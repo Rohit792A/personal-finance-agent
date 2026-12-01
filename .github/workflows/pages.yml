@@ -42,7 +42,7 @@ jobs:
           cache-dependency-path: app/frontend/package-lock.json
       - name: Read the Pages settings
         id: pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
       - run: npm ci
       - name: Build in recorded mode
         env:
