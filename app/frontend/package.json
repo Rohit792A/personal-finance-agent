@@ -16,7 +16,7 @@
   },
   "dependencies": {
     "dompurify": "^3.4.17",
-    "firebase": "^12.19.0",
+    "firebase": "^13.4.0",
     "lucide-react": "^1.59.0",
     "marked": "^12.0.2",
     "react": "^19.3.1",
