@@ -74,6 +74,10 @@ def test_alert_and_statement_line_of_the_same_type():
     assert rule("UPI/ZOMATO LTD/627000000555/food", "[HDFC Alert] ZOMATO") == MATCH_ALERT_AND_STATEMENT
 
 
+def test_an_unrelated_alert_and_statement_line_do_not_merge():
+    assert rule("UPI/ZOMATO LTD/627000000555/food", "[HDFC Alert] METRO TRANSIT") is None
+
+
 def test_a_transfer_labelled_differently_matches_only_with_similar_wording():
     assert rule("UPI/Rohit Kushwaha/655909496650/To back", "UPI Rohit Kushwaha To back",
                 "EXPENSE", "TRANSFER") == MATCH_RELABELLED

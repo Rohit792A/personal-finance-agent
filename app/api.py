@@ -33,7 +33,9 @@ Route Map & Architectural Responsibilities:
 11. Cloud Scheduler (`POST /internal/gmail-sync` hourly on personal, `POST /internal/demo-reset`
     nightly on demo): only accept Cloud Scheduler's Google-signed OIDC token.
 """
+import hashlib
 import os
+from pathlib import Path
 import re
 import uuid
 import shutil
@@ -166,6 +168,8 @@ def require_gmail_enabled() -> None:
     """Gmail sync only exists in the personal environment; the demo holds no Gmail access."""
     if config.IS_DEMO:
         raise HTTPException(status_code=403, detail="Gmail sync is turned off in the demo.")
+    if config.LOCAL_RUNTIME:
+        raise HTTPException(status_code=403, detail="Gmail sync is disabled in local mode.")
 
 
 def _ai_usage_today() -> Dict[str, int]:
@@ -305,7 +309,7 @@ def get_me(user: AuthUser = Depends(current_user)):
         "provider": user.provider,
         "environment": config.APP_ENV,
         "features": {
-            "gmail_sync": not config.IS_DEMO,
+            "gmail_sync": not (config.IS_DEMO or config.LOCAL_RUNTIME),
             "uploads": config.AI_DAILY_LIMITS.get("upload", 1) > 0,
             "ai": True,
         },
@@ -366,6 +370,11 @@ async def upload_document(file: UploadFile = File(...), password: str = Form("")
                     raise HTTPException(status_code=413, detail="File is too large (maximum 25 MB).")
                 buffer.write(chunk)
 
+        digest = None
+        if config.ENABLE_STATEMENT_RAG and ext == ".pdf":
+            with open(file_path, "rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+
         # Execute extraction workflow in a background worker thread
         result = await asyncio.to_thread(process_file, file_path, password)
 
@@ -390,6 +399,26 @@ async def upload_document(file: UploadFile = File(...), password: str = Form("")
         ]
         if isinstance(result, dict) and result.get("messages"):
             notifications = result["messages"] + [n for n in notifications if n not in result["messages"]]
+
+        if digest:
+            from main import _unlock_for_reading
+            from statement_rag import index_pdf
+
+            def index_upload():
+                _unlock_for_reading(file_path, password)
+                database = DatabaseManager()
+                try:
+                    return index_pdf(database.pool, Path(file_path), digest)
+                finally:
+                    database.close()
+
+            try:
+                indexed = await asyncio.to_thread(index_upload)
+                if indexed:
+                    notifications.append(f"Indexed {indexed} statement excerpts for AI CFO search.")
+            except Exception as error:
+                logger.warning("Could not index uploaded statement (%s).", type(error).__name__)
+                notifications.append("Ledger import succeeded. Statement search indexing failed. Re-upload to retry indexing.")
 
         return {
             "status": "success",
@@ -2122,7 +2151,7 @@ def get_a2a_agent_registry(include_gcp_live: bool = Query(False)):
         "total_agents": len(cards),
         "agent_cards": cards,
     }
-    if include_gcp_live:
+    if include_gcp_live and not config.LOCAL_RUNTIME:
         response["gcp_cloud_registry"] = orchestrator.a2a.registry.fetch_from_gcp_agent_registry()
     return response
 
@@ -2149,6 +2178,8 @@ def sync_agents_to_google_cloud_registry():
     from mcp import AgenticCFOOrchestrator
 
     orchestrator = AgenticCFOOrchestrator()
+    if config.LOCAL_RUNTIME:
+        raise HTTPException(status_code=403, detail="Cloud Agent Registry is disabled in local mode.")
     tools = orchestrator.mcp_server.list_tools()
     return orchestrator.a2a.registry.sync_to_gcp_agent_registry(mcp_tools=tools)
 
@@ -2267,6 +2298,7 @@ def run_omnipresent_jarvis_command(payload: OmnipresentCommandRequest):
         search_query=payload.search_query,
         history=payload.history,
         auto_execute=payload.auto_execute,
+        before_chat=ai_quota('chat'),
     )
 
 
@@ -2371,6 +2403,21 @@ def verify_required_secrets():
 
     Raises secret_store.SecretNotFoundError with setup instructions if it is missing.
     """
+    if config.LOCAL_RUNTIME:
+        if len(config.LOCAL_ACCESS_KEY) < 24:
+            raise RuntimeError("Set LOCAL_ACCESS_KEY to a random key of at least 24 characters.")
+        if not config.DATABASE_URL:
+            config.get_db_password()
+        if config.ENABLE_STATEMENT_RAG:
+            from statement_rag import initialize
+
+            database = DatabaseManager()
+            try:
+                initialize(database.pool)
+            finally:
+                database.close()
+        logger.info("Local runtime enabled (Ollama). Statement search enabled: %s.", config.ENABLE_STATEMENT_RAG)
+        return
     config.get_db_password()
     logger.info("Required secrets are available (database password loaded from env/Secret Manager).")
     logger.info(
@@ -2389,4 +2436,4 @@ async def start_background_gmail_scheduler():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("api:app", host="0.0.0.0", port=8080, reload=True)
+    uvicorn.run("api:app", host="127.0.0.1" if config.LOCAL_RUNTIME else "0.0.0.0", port=8080, reload=not config.LOCAL_RUNTIME)

@@ -375,9 +375,11 @@ export function AgentRegistryScreen() {
               4-Agent CFO Fleet &amp; Closed-Loop Categorization Registry
             </h2>
             <p className="mt-1 text-sm text-fg-muted">
+              {import.meta.env.MODE === 'local-app' ? 'Agent cards and ledger tools run in this app.' : <>
               Provisioned on <code className="font-mono text-fg">{registry?.gcp_agent_registry_api ?? 'agentregistry.googleapis.com/v1alpha'}</code>{' '}
               in project <code className="font-mono text-fg">{registry?.gcp_project_id ?? 'personal-finance-agent-507010'}</code>{' '}
               with SPIFFE workload identity and Official MCP tool bindings.
+              </>}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">

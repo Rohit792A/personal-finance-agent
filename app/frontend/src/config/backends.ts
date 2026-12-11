@@ -51,6 +51,7 @@ export function devBackendOverride(): string | undefined {
 
 /** Returns null when the sign-in method has no backend (e.g. anonymous). */
 export function resolveBackend(signInProvider: string | null): BackendTarget | null {
+  if (import.meta.env.MODE === 'local-app') return { baseUrl: '', expected: null };
   const override = devBackendOverride();
   if (override !== undefined) return { baseUrl: override, expected: null };
   const environment = environmentForProvider(signInProvider);

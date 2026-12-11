@@ -1,5 +1,7 @@
 # Personal Finance AI
 
+Run the app on your own machine with local AI and hosted Supabase using the [Ollama setup guide](docs/LOCAL_OLLAMA.md).
+
 **An AI-assisted personal finance ledger for Indian bank accounts.** It reads bank statements, receipts, spreadsheets and Gmail bank alerts with Google Gemini, reconciles them into one deduplicated ledger, and adds analytics, budgets, forecasts, an AI "CFO" chat and voice clarification on top. An orchestrator with four specialist agents (A2A Agent Cards, in-process delegation) and a Ledger MCP server sit behind the same API.
 
 ![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)

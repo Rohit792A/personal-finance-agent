@@ -20,6 +20,7 @@ import logging
 import re
 from typing import Optional
 
+import config
 from config import PROJECT_ID, LOCATION, MODEL_LITE
 from gemini import reply_text
 from telemetry.tracer import model_call_span
@@ -174,6 +175,10 @@ class VoiceAgent:
 
     @property
     def model(self):
+        if config.LOCAL_RUNTIME:
+            from ollama_model import OllamaModel
+
+            return OllamaModel()
         if not VoiceAgent._model_initialized:
             VoiceAgent._model_initialized = True
             try:
@@ -188,6 +193,8 @@ class VoiceAgent:
 
     @property
     def tts_client(self):
+        if config.LOCAL_RUNTIME:
+            return None
         if not VoiceAgent._tts_initialized:
             VoiceAgent._tts_initialized = True
             try:
@@ -202,6 +209,8 @@ class VoiceAgent:
 
     @property
     def stt_client(self):
+        if config.LOCAL_RUNTIME:
+            return None
         if not VoiceAgent._stt_initialized:
             VoiceAgent._stt_initialized = True
             try:
@@ -292,6 +301,8 @@ class VoiceAgent:
         # Fallback to Gemini Multimodal Audio transcription
         if self.model:
             try:
+                if config.LOCAL_RUNTIME:
+                    return None
                 from vertexai.generative_models import Part
 
                 clean_mime = mime_type.split(";")[0].strip() if mime_type else "audio/webm"

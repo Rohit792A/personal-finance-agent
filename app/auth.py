@@ -20,6 +20,7 @@ Admin SDK is needed. All "who is this user" logic lives here, which keeps the do
 multi-user later (see docs/OVERHAUL_PLAN.md section 7).
 """
 import hashlib
+import hmac
 import logging
 import re
 import threading
@@ -29,7 +30,6 @@ from dataclasses import dataclass
 from typing import Callable, Dict, Optional
 
 import requests
-from google.auth import jwt as google_jwt
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 
@@ -108,6 +108,8 @@ _google_oidc_certs = _CertCache(GOOGLE_OIDC_CERTS_URL)
 
 
 def _decode(token: str, cert_cache: _CertCache, audience: str) -> dict:
+    from google.auth import jwt as google_jwt
+
     """Verifies signature (RS256 only), expiry and audience; refreshes certs once on key rotation."""
     try:
         header = google_jwt.decode_header(token)
@@ -247,6 +249,14 @@ class FirebaseAuthMiddleware:
         return path.startswith(self.public_prefixes)
 
     async def __call__(self, scope, receive, send):
+        # The HTML shell is public. JSON and file downloads still need the local key.
+        if config.LOCAL_RUNTIME and scope["type"] == "http" and scope["method"] == "GET":
+            pages = {"/transactions", "/analytics", "/budgets", "/forecast", "/upload",
+                     "/ai-cfo", "/agents", "/bank-sync"}
+            accepts_html = any(name == b"accept" and b"text/html" in value
+                               for name, value in scope.get("headers", []))
+            if accepts_html and scope["path"].rstrip("/") in pages:
+                scope = dict(scope, path="/", raw_path=b"/")
         if scope["type"] != "http" or scope["method"] == "OPTIONS" or self._is_public(scope["path"]):
             await self.app(scope, receive, send)
             return
@@ -255,7 +265,15 @@ class FirebaseAuthMiddleware:
         try:
             if not token:
                 raise AuthError(401, "Sign in required.")
-            if scope["path"].startswith(self.internal_prefix):
+            if config.LOCAL_RUNTIME:
+                if scope["path"].startswith(self.internal_prefix):
+                    raise AuthError(403, "Cloud scheduler routes are disabled in local mode.")
+                if not config.LOCAL_ACCESS_KEY or not hmac.compare_digest(
+                    token.encode(), config.LOCAL_ACCESS_KEY.encode(),
+                ):
+                    raise AuthError(401, "Invalid local access key.")
+                state["user"] = AuthUser("local-owner", "", "local")
+            elif scope["path"].startswith(self.internal_prefix):
                 state["scheduler"] = await run_in_threadpool(self._verify_internal, token)
             else:
                 state["user"] = await run_in_threadpool(self._authenticate, token)

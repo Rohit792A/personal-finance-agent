@@ -35,6 +35,29 @@ if _env_path.exists():
             _val = _val.strip().strip('"').strip("'")
             os.environ.setdefault(_key, _val)
 
+# The native launcher explicitly opts into the Google-free runtime.
+APP_RUNTIME = os.getenv("APP_RUNTIME", "legacy").strip().lower()
+if APP_RUNTIME not in {"legacy", "local"}:
+    raise ValueError("APP_RUNTIME must be local or legacy.")
+LOCAL_RUNTIME = APP_RUNTIME == "local"
+LOCAL_ACCESS_KEY = os.getenv("LOCAL_ACCESS_KEY", "")
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3:1.7b")
+OLLAMA_EMBED_MODEL = os.getenv("OLLAMA_EMBED_MODEL", "all-minilm")
+OLLAMA_CONTEXT = int(os.getenv("OLLAMA_CONTEXT", "2048"))
+OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "120"))
+LOCAL_OCR_COMMAND = os.getenv("LOCAL_OCR_COMMAND", "")
+ENABLE_STATEMENT_RAG = LOCAL_RUNTIME and os.getenv("ENABLE_STATEMENT_RAG", "0") == "1"
+
+if LOCAL_RUNTIME:
+    # Ignore inherited deployment flags when running the local application.
+    for _cloud_flag in (
+        "INSTANCE_CONNECTION_NAME", "STATEMENT_BUCKET", "MODEL_ARMOR_TEMPLATE",
+        "SDP_ENABLED", "ENABLE_CLOUD_TRACE", "ENABLE_VERTEX_CONTEXT_CACHE",
+        "ENABLE_GMAIL_BACKGROUND_WORKER", "INTERNAL_AUDIENCE",
+    ):
+        os.environ[_cloud_flag] = ""
+
 # Configure structured logging
 logging.basicConfig(
     level=logging.INFO,
@@ -97,6 +120,9 @@ MODEL_NAME = model_setting(("MODEL_NAME", "GEMINI_MODEL"), DEFAULT_MODEL_NAME)
 MODEL_LITE = model_setting(("MODEL_LITE",), DEFAULT_MODEL_LITE)
 MODEL_PRO = model_setting(("MODEL_PRO",), DEFAULT_MODEL_PRO)
 
+if LOCAL_RUNTIME:
+    MODEL_NAME = MODEL_LITE = MODEL_PRO = OLLAMA_MODEL
+
 # Which environment this backend serves (Phase 1, DEC-025). Both run the same code:
 # - "personal": your real data, Gmail sync, no AI limits.
 # - "demo": sample data reset nightly, shareable login, Gmail turned off, AI daily limits.
@@ -134,6 +160,7 @@ DB_NAME = os.getenv("DB_NAME", "postgres")
 SUPABASE_PROJECT_REF = os.getenv("SUPABASE_PROJECT_REF", _ENV_DATABASE_DEFAULTS[APP_ENV]["project_ref"])
 SUPABASE_POOLER_HOST = os.getenv("SUPABASE_POOLER_HOST", _ENV_DATABASE_DEFAULTS[APP_ENV]["pooler_host"])
 SUPABASE_POOLER_PORT = int(os.getenv("SUPABASE_POOLER_PORT", "6543"))
+SUPABASE_SSL_ROOT_CERT = os.getenv("SUPABASE_SSL_ROOT_CERT", "")
 # Name of the Secret Manager secret holding the database password (one per environment).
 DB_PASSWORD_SECRET = os.getenv("DB_PASSWORD_SECRET", _ENV_DATABASE_DEFAULTS[APP_ENV]["password_secret"])
 # Optional overrides: a full database URL (for example a local test database), or a legacy
@@ -193,6 +220,11 @@ def get_db_password() -> str:
 
     Raises secret_store.SecretNotFoundError (with setup instructions) if neither is available.
     """
+    if LOCAL_RUNTIME:
+        password = os.getenv("DB_PASS")
+        if not password:
+            raise RuntimeError("Set DB_PASS in .env or configure DATABASE_URL.")
+        return password
     import secret_store  # lazy import: secret_store also imports config lazily
 
     return secret_store.get_secret(DB_PASSWORD_SECRET, env_var="DB_PASS")

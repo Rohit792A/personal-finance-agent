@@ -16,8 +16,14 @@ import json
 import logging
 import pandas as pd
 import sqlalchemy
-import vertexai
-from vertexai.generative_models import GenerativeModel
+
+import config
+
+if not config.LOCAL_RUNTIME:
+    import vertexai
+    from vertexai.generative_models import GenerativeModel
+else:
+    from ollama_model import OllamaModel
 
 from config import LOCATION, MODEL_NAME, PROJECT_ID
 from database import DatabaseManager
@@ -54,8 +60,11 @@ class AISpreadsheetImporter:
     
     def __init__(self):
         try:
-            vertexai.init(project=PROJECT_ID, location=LOCATION)
-            self.model = GenerativeModel(MODEL_NAME)
+            if config.LOCAL_RUNTIME:
+                self.model = OllamaModel()
+            else:
+                vertexai.init(project=PROJECT_ID, location=LOCATION)
+                self.model = GenerativeModel(MODEL_NAME)
             self.db_manager = DatabaseManager()
         except Exception as e:
             raise ExtractionError("Failed to initialize AI Importer") from e
@@ -137,15 +146,21 @@ class AISpreadsheetImporter:
         logger.info(f" Sending sheet to Gemini ({MODEL_NAME}) for table-aware parsing...")
         try:
             # One span per Gemini call, with its token usage (DEC-063).
-            with model_call_span("vertex_ai.spreadsheet_importer", MODEL_NAME, "spreadsheet_importer") as call:
-                response = generate_with_timeout(
-                    self.model,
-                    prompt,
-                    generation_config={"response_mime_type": "application/json"},
-                )
-                call.record(response)
+            if config.LOCAL_RUNTIME:
+                from local_extraction import rows as extract_rows
 
-            raw_json = json.loads(reply_text(response))
+                rows = []
+                for start in range(0, len(raw_df), 6):
+                    batch = raw_df.iloc[start:start + 6].to_csv(index=False)
+                    batch_prompt = prompt.replace(sheet_text, batch, 1)
+                    if len(batch_prompt) > 6500:
+                        raise ExtractionError("The spreadsheet is too wide for the local reader.")
+                    rows.extend(extract_rows(batch_prompt, "spreadsheet_importer"))
+                if not rows:
+                    raise ExtractionError("The local reader found no spreadsheet transactions.")
+                raw_json = {"transactions": rows}
+            else:
+                raw_json = self._extract_cloud_sheet(prompt)
             rows = raw_json.get("transactions") if isinstance(raw_json, dict) else raw_json
             if not isinstance(rows, list):
                 raise ExtractionError("Extracted spreadsheet data did not match required schema")
@@ -193,25 +208,20 @@ class AISpreadsheetImporter:
 
         # Initialize the Voice Agent
         # Save to PostgreSQL with cross-source reconciliation (prevents duplicating daily Gmail alerts)
-        self.db_manager.save_transactions_batch(validated_data.transactions, excel_file_path)
+        if config.LOCAL_RUNTIME:
+            from pathlib import Path
+            from database import FileAlreadyImported
 
-        with self.db_manager.pool.begin() as db_conn:
-            # Update file tracking
-            log_query = sqlalchemy.text("""
-                INSERT INTO ingested_files (file_hash, file_name, rows_imported)
-                VALUES (:hash, :name, :count)
-                ON CONFLICT (file_hash) DO NOTHING;
-            """)
-
-            db_conn.execute(
-                log_query,
-                {"hash": file_hash, "name": excel_file_path, "count": len(validated_data.transactions)},
-            )
-
-            logger.info(
-                f" Success! Database updated:{len(expenses_found)} Expenses"
-                f" and {len(income_found)} Income rows."
-            )
+            try:
+                self.db_manager.save_transactions_batch(
+                    validated_data.transactions, excel_file_path,
+                    file_hash=file_hash, file_name=Path(excel_file_path).name,
+                )
+            except FileAlreadyImported:
+                return {"status": "skipped", "message": "This spreadsheet was already imported."}
+        else:
+            self.db_manager.save_transactions_batch(validated_data.transactions, excel_file_path)
+            self._track_cloud_import(file_hash, excel_file_path, len(validated_data.transactions))
 
         self.db_manager.close()
         return {
@@ -222,6 +232,31 @@ class AISpreadsheetImporter:
             "income": len(income_found),
             "notes": date_notes,
         }
+
+    def _track_cloud_import(self, file_hash, excel_file_path, row_count):
+        with self.db_manager.pool.begin() as db_conn:
+            # Update file tracking
+            log_query = sqlalchemy.text("""
+                INSERT INTO ingested_files (file_hash, file_name, rows_imported)
+                VALUES (:hash, :name, :count)
+                ON CONFLICT (file_hash) DO NOTHING;
+            """)
+
+            db_conn.execute(
+                log_query,
+                {"hash": file_hash, "name": excel_file_path, "count": row_count},
+            )
+
+    def _extract_cloud_sheet(self, prompt):
+        with model_call_span("vertex_ai.spreadsheet_importer", MODEL_NAME, "spreadsheet_importer") as call:
+            response = generate_with_timeout(
+                self.model,
+                prompt,
+                generation_config={"response_mime_type": "application/json"},
+            )
+            call.record(response)
+
+        return json.loads(reply_text(response))
 
 
 if __name__ == "__main__":

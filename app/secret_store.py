@@ -25,8 +25,13 @@ import threading
 import time
 from typing import Dict, Optional, Tuple
 
-import google.auth
-from google.auth.transport.requests import AuthorizedSession
+import config
+
+if not config.LOCAL_RUNTIME:
+    import google.auth
+    from google.auth.transport.requests import AuthorizedSession
+else:
+    AuthorizedSession = None
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +55,7 @@ def _project_id() -> str:
     return config.PROJECT_ID
 
 
-def _authorized_session() -> AuthorizedSession:
+def _authorized_session() -> 'AuthorizedSession':
     global _session
     if _session is None:
         credentials, _ = google.auth.default(
@@ -128,6 +133,11 @@ def get_secret(
         if env_value:
             return env_value
 
+    if config.LOCAL_RUNTIME:
+        if required:
+            raise SecretNotFoundError(f"Set {env_var or name} in the local environment.")
+        return None
+
     now = time.monotonic()
     with _lock:
         cached = _cache.get(name)
@@ -157,6 +167,8 @@ def set_secret(name: str, value: str, disable_previous: bool = True) -> str:
     With `disable_previous`, older enabled versions are disabled (not destroyed), so only the
     new value can be read but a rollback is still possible. Returns the new version's name.
     """
+    if config.LOCAL_RUNTIME:
+        raise RuntimeError("Edit local secrets in .env.")
     if not value:
         raise ValueError(f"Refusing to store an empty value in secret '{name}'.")
     session = _authorized_session()

@@ -32,6 +32,8 @@ _client = None
 
 
 def _storage_client():
+    if config.LOCAL_RUNTIME:
+        raise ValueError("Copy legacy Cloud Storage documents to the local statement directory first.")
     global _client
     if _client is None:
         from google.cloud import storage  # lazy: not needed in local mode

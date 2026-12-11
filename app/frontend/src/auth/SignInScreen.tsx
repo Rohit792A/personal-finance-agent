@@ -30,6 +30,8 @@ function GoogleMark() {
   );
 }
 
+const local = import.meta.env.MODE === 'local-app';
+
 type Pending = 'google' | 'password' | null;
 
 export function SignInScreen() {
@@ -58,12 +60,12 @@ export function SignInScreen() {
   async function handlePassword(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     setGoogleError(null);
-    if (!email.trim()) {
+    if (!local && !email.trim()) {
       setPasswordError('Enter your email address.');
       return;
     }
     if (!password) {
-      setPasswordError('Enter your password.');
+      setPasswordError(local ? 'Enter your local access key.' : 'Enter your password.');
       return;
     }
     setPending('password');
@@ -71,7 +73,7 @@ export function SignInScreen() {
     try {
       await signInWithPassword(email, password);
     } catch (error) {
-      setPasswordError(describeAuthError(error));
+      setPasswordError(local ? (error instanceof Error ? error.message : 'Sign-in failed.') : describeAuthError(error));
     } finally {
       setPending(null);
     }
@@ -106,6 +108,7 @@ export function SignInScreen() {
             </div>
           ) : null}
 
+          {!local && <>
           <button
             type="button"
             onClick={() => void handleGoogle()}
@@ -127,14 +130,16 @@ export function SignInScreen() {
             <span className="h-px flex-1 bg-line" />
           </div>
 
+          </>}
           <form onSubmit={(event) => void handlePassword(event)} noValidate aria-labelledby={`${ids}-demo-title`}>
             <h2 id={`${ids}-demo-title`} className="text-sm font-semibold">
-              Demo account
+              {local ? 'Local workspace' : 'Demo account'}
             </h2>
             <p className="mt-1 text-xs text-fg-muted">
-              Use the demo email and password you were given. The demo uses sample data.
+              {local ? 'Enter the access key for this installation.' : 'Use the demo email and password you were given. The demo uses sample data.'}
             </p>
 
+            {!local && <>
             <label htmlFor={emailId} className="mt-4 block text-sm font-medium">
               Email
             </label>
@@ -153,8 +158,9 @@ export function SignInScreen() {
               className={`${inputClass} mt-1 h-10`}
             />
 
+            </>}
             <label htmlFor={passwordId} className="mt-3 block text-sm font-medium">
-              Password
+              {local ? 'Local access key' : 'Password'}
             </label>
             <div className="relative mt-1">
               <input
@@ -195,12 +201,12 @@ export function SignInScreen() {
 
             <button type="submit" disabled={busy} className={`${buttonClass('primary')} mt-4 w-full`}>
               {pending === 'password' ? <Spinner /> : null}
-              <span>{pending === 'password' ? 'Signing in…' : 'Sign in to the demo'}</span>
+              <span>{pending === 'password' ? 'Signing in…' : local ? 'Unlock workspace' : 'Sign in to the demo'}</span>
             </button>
           </form>
         </div>
 
-        <p className="mt-6 text-center text-xs text-fg-muted">Google sign-in is for the account owner.</p>
+        {!local && <p className="mt-6 text-center text-xs text-fg-muted">Google sign-in is for the account owner.</p>}
       </main>
     </div>
   );

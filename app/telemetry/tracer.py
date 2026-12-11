@@ -27,6 +27,8 @@ import contextlib
 import functools
 import logging
 import os
+
+import config
 import threading
 import time
 import uuid
@@ -101,7 +103,9 @@ try:
         def shutdown(self):
             return None
 
-    _resource = Resource.create({"service.name": "personal-finance-agentic-cfo", "service.version": "3.0.0"})
+    _resource = Resource({"service.name": "personal-finance-agentic-cfo", "service.version": "3.0.0"}) if config.LOCAL_RUNTIME else Resource.create(
+        {"service.name": "personal-finance-agentic-cfo", "service.version": "3.0.0"}
+    )
     _provider = TracerProvider(resource=_resource)
     _otel_exporter = _RecentSpansExporter()
     _provider.add_span_processor(SimpleSpanProcessor(_otel_exporter))

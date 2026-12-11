@@ -42,7 +42,7 @@ export const API_ENDPOINTS = {
 
 /** Default request timeout (AI-backed endpoints pass longer ones). */
 export const DEFAULT_TIMEOUT_MS = 60_000;
-export const AI_TIMEOUT_MS = 90_000;
+export const AI_TIMEOUT_MS = import.meta.env.MODE === 'local-app' ? 300_000 : 90_000;
 export const LONG_TIMEOUT_MS = 180_000;
 /**
  * Statement imports (upload, Unlock & Sync, Gmail sync): the backend reads a long PDF a few pages

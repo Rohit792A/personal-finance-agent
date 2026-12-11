@@ -85,7 +85,7 @@ def _batch_counts(summary) -> dict:
 
 def _saved_statement_passwords() -> list[str]:
     """The statement PDF passwords saved for Bank Sync (Secret Manager; personal backend only)."""
-    if config.IS_DEMO:
+    if config.IS_DEMO or config.LOCAL_RUNTIME:
         return []
     from gmail_sync import _load_statement_passwords  # lazy: Gmail sync isn't needed for most uploads
 
@@ -205,7 +205,7 @@ def _process_file(file_path_or_uri: str, pdf_password: str, tracer: AgentTracer)
                     if getattr(tx, 'is_self_transfer', False):
                         tx.category = "Transfer"
                         tx.transaction_type = "TRANSFER"
-                        tx.requires_human_review = False
+                        tx.requires_human_review = config.LOCAL_RUNTIME
                         user_messages.append(f"Self-transfer detected: {tx.description} (₹{tx.amount})")
                         continue
 

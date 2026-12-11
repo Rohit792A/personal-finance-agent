@@ -17,7 +17,10 @@ import logging
 import os
 import threading
 
-from google.api_core import exceptions as google_exceptions
+import config
+
+if not config.LOCAL_RUNTIME:
+    from google.api_core import exceptions as google_exceptions
 
 logger = logging.getLogger(__name__)
 

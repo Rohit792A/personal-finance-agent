@@ -25,9 +25,10 @@ voice agent's Flash-Lite classifier.
 import logging
 import re
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from pydantic import BaseModel, Field
 
+import config
 import owner_profile
 from database import DatabaseManager
 from security.auth import AgentIdentityManager
@@ -235,8 +236,8 @@ class A2AOrchestrator:
         elif intent == "VERIFY_MATH_INTEGRITY":
             opening = float(payload.get("opening_balance", 0))
             closing = float(payload.get("closing_balance", 0))
-            credits = float(payload.get("total_credits", 0))
-            debits = float(payload.get("total_debits", 0))
+            credits = float(payload["total_credits"])
+            debits = float(payload["total_debits"])
             return self._call_mcp(
                 "calculate_balance_reconciliation",
                 {
@@ -1502,6 +1503,7 @@ class AgenticCFOOrchestrator:
         search_query: str = "",
         history: Optional[List[Dict[str, Any]]] = None,
         auto_execute: bool = True,
+        before_chat: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         """Omnipresent 'Jarvis' Master Orchestrator handler available across every web app screen.
         Coordinates all 4 specialist agents (ingestion, reconciliation, clarification, advisor) and
@@ -1598,6 +1600,14 @@ class AgenticCFOOrchestrator:
             r"(?:#|transaction\s+#?|tx\s+#?|id\s+#?)(\d{1,6})\b.*?\b(?:to|as|into|category)\s+([a-zA-Z/ ]+)",
             msg_lower,
         )
+        def proposed_change(action, reply):
+            return {
+                "status": "PREVIEW", "reply": reply, "spoken_reply": reply,
+                "agents_invoked": agents_invoked, "actions_taken": [],
+                "proposed_actions": [action], "ledger_mutated": False,
+                "current_screen": current_screen, "effective_month": effective_month or "ALL",
+            }
+
         if tx_id_match:
             target_id = int(tx_id_match.group(1))
             raw_cat_phrase = tx_id_match.group(2).strip()
@@ -1625,6 +1635,11 @@ class AgenticCFOOrchestrator:
                         if resolved_cat in ("Paycheck", "Bonus", "Interest")
                         else "EXPENSE"
                     )
+                    if not auto_execute:
+                        return proposed_change(
+                            {"type": "UPDATE_TRANSACTION", "id": target_id, "category": resolved_cat},
+                            f"Proposed change: categorize transaction #{target_id} as {resolved_cat}.",
+                        )
                     apply_res = self.apply_master_resolutions(
                         updates=[
                             {
@@ -1693,6 +1708,11 @@ class AgenticCFOOrchestrator:
                 resolved_cat = self.a2a.voice_agent.resolve_category(raw_cat_phrase)
 
             if resolved_cat and len(raw_payee) >= 3:
+                if not auto_execute:
+                    return proposed_change(
+                        {"type": "TEACH_LEARNED_RULE", "payee_pattern": raw_payee, "category": resolved_cat},
+                        f"Proposed rule: categorize {raw_payee} as {resolved_cat}.",
+                    )
                 learn_res = self.resolve_and_learn(
                     description=raw_payee,
                     payee_pattern=raw_payee,
@@ -1808,41 +1828,50 @@ class AgenticCFOOrchestrator:
             for kw in ("reconcile", "balance math", "opening balance", "closing balance", "kotak", "hdfc balance", "bank balance")
         ):
             rec_map = self.db_manager.get_reconciled_monthly_balances()
-            target_m = effective_month if (effective_month and effective_month in rec_map) else (sorted(rec_map.keys())[-1] if rec_map else "2026-10")
-            rec_info = rec_map.get(target_m) or {}
-            math_res = self.a2a.delegate_task(
-                AgentMessage(
-                    sender_agent="orchestrator",
-                    target_agent="reconciliation-agent",
-                    intent="VERIFY_MATH_INTEGRITY",
-                    payload={
-                        "opening_balance": rec_info.get("opening_balance"),
-                        "closing_balance": rec_info.get("closing_balance"),
-                        "month": target_m,
-                    },
-                    workload_token=orch_token,
-                    trace_id=tracer.trace_id,
-                ),
-                tracer=tracer,
-            )
-            agents_invoked.append("reconciliation-agent")
-            open_b = float(rec_info.get("opening_balance", 0.0))
-            close_b = float(rec_info.get("closing_balance", 0.0))
-            kotak_b = float(rec_info.get("kotak_closing", 0.0))
-            hdfc_b = float(rec_info.get("hdfc_closing", 0.0))
+            target_m = effective_month or max(rec_map, default=None)
+            rec_info = rec_map.get(target_m)
+            if not rec_info:
+                return {
+                    "status": "COMPLETED", "reply": "No statement balances are available for that month.",
+                    "spoken_reply": "No statement balances are available for that month.",
+                    "agents_invoked": agents_invoked, "actions_taken": [], "ledger_mutated": False,
+                    "current_screen": current_screen, "effective_month": target_m or "ALL",
+                }
+            flow = self.mcp_server.execute_tool(
+                "get_financial_summary", {"month": target_m}, caller_agent_id="orchestrator",
+            ).get("data") or {}
+            result = {}
+            if "total_income" in flow and "total_expense" in flow:
+                math_res = self.a2a.delegate_task(
+                    AgentMessage(
+                        sender_agent="orchestrator", target_agent="reconciliation-agent",
+                        intent="VERIFY_MATH_INTEGRITY",
+                        payload={
+                            "opening_balance": rec_info["opening_balance"],
+                            "closing_balance": rec_info["closing_balance"],
+                            "total_credits": flow["total_income"],
+                            "total_debits": flow["total_expense"],
+                        },
+                        workload_token=orch_token, trace_id=tracer.trace_id,
+                    ),
+                    tracer=tracer,
+                )
+                agents_invoked.append("reconciliation-agent")
+                result = math_res.get("result") or {}
+            open_b = rec_info["opening_balance"]
+            close_b = rec_info["closing_balance"]
+            if "delta" in result and "is_balanced" in result:
+                status = "Balanced" if result["is_balanced"] else "Discrepancy found"
+                outcome = f"{status}. Statement close minus calculated ledger close: ₹{result['delta']:,.2f}."
+            else:
+                outcome = "The recorded balances could not be verified against the ledger."
             reply_md = (
-                f"### Reconciled Bank Balance Audit (`{target_m}`)\n"
-                f"- **Start of Month Combined Balance**: **₹{open_b:,.2f}**\n"
-                f"- **End of Month Combined Balance**: **₹{close_b:,.2f}** (`0.00` discrepancy)\n"
-                f"- **Per-Bank Breakdown (`{target_m}`)**:\n"
-                f"  - **Kotak (SA + ActivMoney FD)**: **₹{kotak_b:,.2f}**\n"
-                f"  - **HDFC (SA + Sweep-In FD)**: **₹{hdfc_b:,.2f}**\n"
-                f"- **Verification Status**: `VERIFIED` by `reconciliation-agent` across 19 continuous months (`2025-04` → `2026-10`)."
+                f"### Bank balance audit ({target_m})\n"
+                f"- Statement opening balance: **₹{open_b:,.2f}**\n"
+                f"- Statement closing balance: **₹{close_b:,.2f}**\n"
+                f"- {outcome}"
             )
-            spoken = (
-                f"For {target_m}, your reconciled combined bank balance opened at {open_b:,.0f} rupees and closed at "
-                f"{close_b:,.0f} rupees with zero drift, split between {kotak_b:,.0f} in Kotak and {hdfc_b:,.0f} in HDFC."
-            )
+            spoken = outcome
             return {
                 "status": "COMPLETED",
                 "reply": reply_md,
@@ -1850,7 +1879,7 @@ class AgenticCFOOrchestrator:
                 "agents_invoked": agents_invoked,
                 "actions_taken": [{"type": "VERIFY_BALANCE_MATH", "month": target_m, "closing_balance": close_b}],
                 "ledger_mutated": False,
-                "reconciliation": math_res.get("result"),
+                "reconciliation": result or None,
                 "current_screen": current_screen,
                 "effective_month": target_m,
             }
@@ -1908,9 +1937,14 @@ class AgenticCFOOrchestrator:
             f"IMPORTANT: Cumulative 19-month total income is ₹{cum_inc:,.2f} and cumulative 19-month expense is ₹{cum_exp:,.2f} — NEVER confuse the 19-month cumulative total with 1 month's salary!]\n"
         )
 
+        if before_chat:
+            before_chat()
         advisor = FinancialAdvisor()
         augmented_prompt = f"{context_header}\nUser Question / Command: {clean_msg}"
-        reply_md = advisor.chat(augmented_prompt, history=history)
+        if config.LOCAL_RUNTIME:
+            reply_md = advisor.chat(clean_msg, history=history, month=effective_month)
+        else:
+            reply_md = advisor.chat(augmented_prompt, history=history)
 
         # Fallback deterministic answer if Vertex AI is offline in local test environments
         if (

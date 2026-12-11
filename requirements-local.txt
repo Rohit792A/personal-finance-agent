@@ -1,0 +1,16 @@
+# Native runtime. Install requirements.txt for the legacy deployment.
+fastapi==0.141.1
+uvicorn==0.52.4
+python-multipart==0.0.32
+requests==2.34.2
+SQLAlchemy==2.0.52
+pg8000==1.31.5
+pydantic==2.13.5
+pandas==3.0.5
+openpyxl==3.1.5
+xlrd==2.0.2
+pypdf[crypto]==6.20.1
+opentelemetry-api==1.45.1
+opentelemetry-sdk==1.45.1
+mcp-types==2.3.0
+tzdata

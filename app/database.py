@@ -25,9 +25,6 @@ import sqlalchemy
 import hashlib
 import subprocess
 from sqlalchemy.exc import SQLAlchemyError
-from google.cloud.sql.connector import Connector
-from google.oauth2.credentials import Credentials
-import google.auth
 
 import config
 import owner_profile
@@ -84,6 +81,9 @@ SECURITY_HARDENING_SQL = """
 """
 
 def get_cloud_sql_credentials():
+    import google.auth
+    from google.oauth2.credentials import Credentials
+
     """Retrieve credentials for Cloud SQL Connector, supporting Cloud Shell, local dev, and service accounts."""
     try:
         token = subprocess.check_output(
@@ -294,8 +294,8 @@ def reconcile_rule(incoming_date, incoming_desc, incoming_type, existing_date, e
        labels say (an alert and its statement line, a re-import that labelled it differently,
        or the two sides of a transfer between your own accounts); two payments if they don't.
     2. Otherwise only the same calendar date counts:
-       - same type: a Gmail alert and a statement or receipt row, a shared merchant word, or the
-         same letters (e.g. "KOTAK811" and "KOTAK811/620116025326");
+       - same type: a shared merchant word or similar wording, including for an alert matched
+         against a statement or receipt;
        - different type: one side is a transfer and the wording is similar (a re-import or an
          overlapping statement that labelled the same line differently).
        An expense and an income without a shared reference are never merged.
@@ -307,10 +307,10 @@ def reconcile_rule(incoming_date, incoming_desc, incoming_type, existing_date, e
         return None
     type_in, type_existing = _norm_type(incoming_type), _norm_type(existing_type)
     if type_in == type_existing:
-        if is_alert_description(incoming_desc) != is_alert_description(existing_desc):
-            return MATCH_ALERT_AND_STATEMENT
         if (extract_merchant_tokens(incoming_desc) & extract_merchant_tokens(existing_desc)
                 or _similar_wording(incoming_desc, existing_desc)):
+            if is_alert_description(incoming_desc) != is_alert_description(existing_desc):
+                return MATCH_ALERT_AND_STATEMENT
             return MATCH_SAME_WORDING
         return None
     if "TRANSFER" in (type_in, type_existing) and _similar_wording(incoming_desc, existing_desc):
@@ -447,6 +447,8 @@ class DatabaseManager:
             self.pool = sqlalchemy.create_engine(db_url, pool_pre_ping=True, pool_size=5, max_overflow=10)
         elif config.INSTANCE_CONNECTION_NAME:
             # Legacy Google Cloud SQL instance ("project:region:instance").
+            from google.cloud.sql.connector import Connector
+
             creds = get_cloud_sql_credentials()
             self.connector = Connector(credentials=creds) if creds else Connector()
             self.pool = self._init_pool()
@@ -462,7 +464,15 @@ class DatabaseManager:
                 port=config.SUPABASE_POOLER_PORT,
                 database=DB_NAME or "postgres"
             )
-            self.pool = sqlalchemy.create_engine(url, pool_pre_ping=True, pool_size=5, max_overflow=10)
+            connect_args = {}
+            if config.LOCAL_RUNTIME:
+                import ssl
+
+                tls_context = ssl.create_default_context(cafile=config.SUPABASE_SSL_ROOT_CERT or None)
+                connect_args = {"ssl_context": tls_context, "timeout": 15}
+            self.pool = sqlalchemy.create_engine(
+                url, pool_pre_ping=True, pool_size=5, max_overflow=10, connect_args=connect_args,
+            )
 
         DatabaseManager._shared_pool = self.pool
         DatabaseManager._shared_connector = self.connector
@@ -836,7 +846,7 @@ class DatabaseManager:
                         ai_confidence_score = 100.0,
                         requires_human_review = FALSE,
                         user_locked = TRUE
-                    WHERE id = :id
+                    WHERE id = :id AND NOT user_locked
                 """)
                 is_excel_import = str(gcs_uri or "").lower().endswith((".xlsx", ".xls"))
 
@@ -908,7 +918,10 @@ class DatabaseManager:
                     )
                     category_id = categories.get(cat_key, other_id)
                     confidence_val = getattr(data, "confidence", 100.0)
-                    needs_review = False if (is_transfer or matched_rule) else (getattr(data, 'requires_human_review', False) or (confidence_val < 85.0) or (cat_key not in categories))
+                    needs_review = not matched_rule and (
+                        bool(getattr(data, "requires_human_review", False))
+                        or (not is_transfer and (confidence_val < 85.0 or cat_key not in categories))
+                    )
 
                     match = find_reconcilable_transaction(
                         db_conn,
@@ -929,7 +942,10 @@ class DatabaseManager:
                         banks_existing = account_hints(match.sources, match.description)
                         between_accounts = (match.rule == MATCH_SAME_REFERENCE and bank_in is not None
                                             and bool(banks_existing - {bank_in}))
-                        excel_over_bank = is_excel_import and is_bank_statement_description(match.description)
+                        excel_over_bank = (
+                            is_excel_import and not getattr(data, "requires_human_review", False)
+                            and is_bank_statement_description(match.description)
+                        )
                         bank_over_excel = (
                             is_bank_statement_description(data.description)
                             and not is_bank_statement_description(match.description)

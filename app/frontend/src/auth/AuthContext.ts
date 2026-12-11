@@ -3,9 +3,16 @@ import { createContext, useContext } from 'react';
 
 export type AuthStatus = 'loading' | 'signed-out' | 'signed-in';
 
+export interface SessionUser {
+  uid: string;
+  email: string | null;
+  getIdToken: User['getIdToken'];
+  getIdTokenResult: () => Promise<{ signInProvider: string | null; claims: { firebase?: { sign_in_provider?: string } } }>;
+}
+
 export interface AuthContextValue {
   status: AuthStatus;
-  user: User | null;
+  user: SessionUser | null;
   /** One-off message for the sign-in screen, e.g. after the session expired. */
   notice: string | null;
   /** Rejects with the Firebase error; see describeAuthError. */

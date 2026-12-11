@@ -52,6 +52,8 @@ function recordedDemoEntry(): Plugin {
 
 export default defineConfig(({ command, mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
+  const localApp = mode === 'local-app';
+  const host = localApp ? '127.0.0.1' : '0.0.0.0';
   const backendUrl = env.BACKEND_URL ?? `http://127.0.0.1:${env.BACKEND_PORT ?? '8080'}`;
   // Recorded demo (src/recorded/mode.ts): `--mode recorded` (npm run build:recorded) or VITE_RECORDED_DEMO=1.
   const recordedDemo = mode === 'recorded' || env.VITE_RECORDED_DEMO === '1';
@@ -88,9 +90,16 @@ export default defineConfig(({ command, mode }) => {
     // Always defined, so `import.meta.env.VITE_RECORDED_DEMO === '1'` is a constant and normal builds
     // leave the recorded demo's code out.
     define: { 'import.meta.env.VITE_RECORDED_DEMO': JSON.stringify(recordedDemo ? '1' : '') },
-    plugins: recordedDemo ? [react(), recordedDemoEntry()] : [react()],
+    plugins: [
+      react(),
+      ...(recordedDemo ? [recordedDemoEntry()] : []),
+      ...(localApp ? [{
+        name: 'pfa-local-app-marker',
+        transformIndexHtml: () => [{ tag: 'meta', attrs: { name: 'pfa-runtime', content: 'local' } }],
+      } satisfies Plugin] : []),
+    ],
     server: {
-      host: '0.0.0.0',
+      host,
       port: 5173,
       strictPort: true,
       open: false,
@@ -98,7 +107,7 @@ export default defineConfig(({ command, mode }) => {
       proxy: backendProxy,
     },
     preview: {
-      host: '0.0.0.0',
+      host,
       port: 4173,
       strictPort: true,
       allowedHosts,

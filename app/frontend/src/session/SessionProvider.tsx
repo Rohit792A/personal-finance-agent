@@ -1,10 +1,9 @@
-import type { User } from 'firebase/auth';
 import { CloudOff, ShieldAlert } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { setApiSession } from '../api/client';
 import { isApiError } from '../api/errors';
 import { getMe, type Me } from '../api/me';
-import { useAuth } from '../auth/AuthContext';
+import { useAuth, type SessionUser } from '../auth/AuthContext';
 import { resolveBackend, type BackendTarget } from '../config/backends';
 import { RECORDED_DEMO_URL } from '../recorded/mode';
 import { buttonClass } from '../ui/classes';
@@ -27,7 +26,7 @@ const RECHECK_INTERVAL_MS = 10_000;
  * Children (the app shell and the legacy screens) render only once /me succeeded.
  * Mount with key={user.uid} so a different account always starts from a clean state.
  */
-export function SessionProvider({ user, children }: { user: User; children: ReactNode }) {
+export function SessionProvider({ user, children }: { user: SessionUser; children: ReactNode }) {
   const { signOut } = useAuth();
   const [phase, setPhase] = useState<Phase>({ kind: 'connecting' });
   const [attempt, setAttempt] = useState(0);
