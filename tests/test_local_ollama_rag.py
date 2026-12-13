@@ -1204,5 +1204,254 @@ def test_local_gmail_legacy_gcs_statement_gives_clear_message(local_runtime_env)
         service.unlock_and_sync_statement(99, "secret")
 
 
+# ---------------------------------------------------------------------------
+# 11. Structured Local Statement Parsing, Fallback Splitting & RAG Categorization
+# ---------------------------------------------------------------------------
+def test_count_row_lines_ignores_kotak_statement_period_date_ranges():
+    import statement_agent
+
+    assert statement_agent.count_row_lines("01 Nov 2026 - 30 Nov 2026") == 0
+    assert statement_agent.count_row_lines("01/11/2026 to 30/11/2026") == 0
+    assert statement_agent.count_row_lines("01-11-2026 - 30-11-2026") == 0
+    assert statement_agent.count_row_lines("1 04 Nov 2026 UPI/Merchant/SBIN/123456789012/Order 500.00 9,500.00") == 1
+    assert statement_agent.count_row_lines("2026-11-05 UPI/Coffee Shop 180.00 9,320.00") == 1
+
+
+def test_local_deterministic_parser_kotak_layout_and_balance_verification(local_runtime_env, tmp_path):
+    import local_statement_parser
+    import statement_agent
+
+    # Simulated 4-page Kotak PDF:
+    # Page 1: period banner + opening balance + 3 rows (with wrapped UPI & Sweep Transfer)
+    # Page 2: repeated header + 2 rows (wrapped Chq/Ref + Interest credit + footer)
+    # Page 3: summary page (0 rows)
+    # Page 4: long legal disclaimer > 5000 chars (0 rows — must NOT trigger batch-size abort!)
+    page1 = "\n".join([
+        "Account Statement",
+        "01 Nov 2026 - 30 Nov 2026",
+        "Sample Holder                                                              Account No. 9900112233",
+        "  #         Date            Description                                        Chq/Ref. No.             Withdrawal (Dr.)        Deposit (Cr.)         Balance",
+        "-          -               Opening Balance                                    -                                             -                     -            38,649.06",
+        "1          04 Nov 2026     UPI/Asha                                           UPI-110011223344                                            5,000.00             43,649.06",
+        "                           Verma/SBIN/990011223344/Payment",
+        "2          05 Nov 2026     UPI/LANDLORD/DBSS/880011223344/Rent                UPI-220011223344                      6,000.00                                   37,649.06",
+        "                           November",
+        "3          05 Nov 2026     SWEEP TRANSFER TO [9988776655]                                                          10,000.00                                   27,649.06",
+    ])
+    page2 = "\n".join([
+        "Sample Holder",
+        "Account Statement        01 Nov 2026 - 30 Nov 2026",
+        "  #          Date            Description                                          Chq/Ref. No.              Withdrawal (Dr.)         Deposit (Cr.)          Balance",
+        " 4          13 Nov 2026     CASHBACK EARNED                                      ONBF-                                                              4.87              27,653.93",
+        "                                                                                 aabbccdd1122334",
+        " 5          30 Nov 2026     Int.Pd:9900112233:01-09-2026 to 30-11-2026                                                                            263.00              27,916.93",
+        "Statement Generated on 02 Dec 2026, 00:50                                                                                                                    Page 2 of 4",
+    ])
+    page3 = "Particulars                       Opening Balance             Closing Balance\nTotal Balance:                    38,649.06                   27,916.93"
+    page4 = ("Important Notice: " + ("Banking terms and conditions apply. " * 200))
+
+    det = local_statement_parser.parse_statement_pages([(1, page1), (2, page2), (3, page3), (4, page4)])
+    assert len(det.rows) == 5
+    assert det.pages_parsed == 2
+    assert det.pages_skipped == 2
+    assert det.balance_checks_passed == 5
+    assert det.balance_checks_total == 5
+    assert det.unparsed_pages == []
+
+    # Row 1: wrapped description stitched & Chq/Ref preserved
+    assert det.rows[0]["date"] == "2026-11-04"
+    assert det.rows[0]["type"] == "INCOME"
+    assert det.rows[0]["amount"] == 5000.0
+    assert "Asha Verma/SBIN/990011223344/Payment" in det.rows[0]["description"]
+    assert "UPI-110011223344" in det.rows[0]["description"]
+
+    # Row 2: withdrawal -> EXPENSE
+    assert det.rows[1]["type"] == "EXPENSE"
+    assert det.rows[1]["amount"] == 6000.0
+    assert "Rent November" in det.rows[1]["description"]
+
+    # Row 3: sweep transfer -> TRANSFER
+    assert det.rows[2]["type"] == "TRANSFER"
+    assert det.rows[2]["category"] == "Transfer"
+    assert det.rows[2]["is_self_transfer"] is True
+
+    # Row 4: wrapped Chq/Ref stitched without spurious space after hyphen
+    assert det.rows[3]["type"] == "INCOME"
+    assert det.rows[3]["amount"] == 4.87
+    assert "ONBF-aabbccdd1122334" in det.rows[3]["description"]
+
+    # Row 5: bank interest credit (and footer NOT stitched into description)
+    assert det.rows[4]["type"] == "INCOME"
+    assert det.rows[4]["category"] == "Interest"
+    assert det.rows[4]["amount"] == 263.0
+    assert "Statement Generated" not in det.rows[4]["description"]
+
+    # End-to-end StatementExtractor in local mode uses deterministic path with ZERO Ollama calls!
+    pdf_path = tmp_path / "Kotak_2026-11.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4 dummy")
+    with patch("statement_agent.pdf_needs_password", return_value=False), \
+         patch("local_documents.pdf_pages", return_value=[(1, page1), (2, page2), (3, page3), (4, page4)]), \
+         patch("database.DatabaseManager.format_learned_rules_prompt", return_value=""), \
+         patch("ollama_model.OllamaModel.generate_content", side_effect=AssertionError("Ollama should not be called")):
+        ext = statement_agent.StatementExtractor()
+        stmt = ext.extract(str(pdf_path))
+    assert len(stmt.transactions) == 5
+    assert ext.pages_read == 4
+
+
+def test_local_deterministic_parser_sbi_credit_before_debit_and_hdfc_value_date():
+    import local_statement_parser
+
+    # SBI layout: Credit appears BEFORE Debit, opposite column is 0, Loan account reverses balance delta
+    sbi_p1 = "\n".join([
+        "    Date                           Transaction Reference                               Ref.No./Chq.No.               Credit                Debit              Balance",
+        "Your Opening Balance on 01-11-26:nullnull           100.00                                               null                 null                  null                 null",
+        "  05-11-26     UPI/CR/111122223333/CASHBACK/HDFC                                                             -             500.00                      0             600.00",
+        "  06-11-26     UPI/DR/444455556666/SWIGGY/ICIC                                                               -                  0                 250.00             350.00",
+        "Your Closing Balance on 30-11-26:                  350.00",
+    ])
+    sbi_p2 = "\n".join([
+        "    Date                           Transaction Reference                               Ref.No./Chq.No.                Credit                Debit              Balance",
+        "Your Opening Balance on 01-11-26:nullnull            160528.00                                            null                 null                  null                 null",
+        "  10-11-26     O.S. DEPOSIT TRANSFER                                                                         -            3000.00                      0          157528.00",
+        "  30-11-26     INTEREST                                                                                      -                    0            1211.00          158739.00",
+    ])
+    res_sbi = local_statement_parser.parse_statement_pages([(1, sbi_p1), (2, sbi_p2)])
+    assert len(res_sbi.rows) == 4
+    assert res_sbi.balance_checks_passed == 4
+    assert res_sbi.unparsed_pages == []
+    assert [r["type"] for r in res_sbi.rows] == ["INCOME", "EXPENSE", "TRANSFER", "EXPENSE"]
+    assert [r["amount"] for r in res_sbi.rows] == [500.0, 250.0, 3000.0, 1211.0]
+
+    # HDFC layout with Value Dt + wrapped Value-Date continuation line
+    hdfc_p1 = "\n".join([
+        "Date       Narration                                    Chq./Ref.No.    Value Dt     Withdrawal Amt.    Deposit Amt.    Closing Balance",
+        "01/11/26   Opening Balance                                                                                                     10,000.00",
+        "02/11/26   NEFT CR-XXNB0145607-MONTHLY SALARY-          XXNBN25182781",
+        "           ACME CORP",
+        "02/11/26                                                                                   0.00            50,000.00           60,000.00",
+        "03/11/26   UPI-SWIGGY-ORDER-518309931851                518309931851    03/11/26          420.50                               59,579.50",
+    ])
+    res_hdfc = local_statement_parser.parse_statement_pages([(1, hdfc_p1)])
+    assert len(res_hdfc.rows) == 2
+    assert res_hdfc.balance_checks_passed == 2
+    assert res_hdfc.rows[0]["type"] == "INCOME" and res_hdfc.rows[0]["amount"] == 50000.0
+    assert "ACME CORP" in res_hdfc.rows[0]["description"]
+    assert res_hdfc.rows[1]["type"] == "EXPENSE" and res_hdfc.rows[1]["amount"] == 420.5
+
+
+def test_local_statement_fallback_compacts_layout_and_splits_batches_recursively(local_runtime_env, tmp_path):
+    import statement_agent
+
+    # Non-tabular layout (no standard table header) with huge ASCII whitespace padding & 4 rows
+    raw_page = "\n".join([
+        "Custom Unstructured Statement Export",
+        "01 Nov 2026 - 30 Nov 2026",
+        "02 Nov 2026" + (" " * 70) + "Coffee Shop Alpha" + (" " * 60) + "150.00 DR",
+        "03 Nov 2026" + (" " * 70) + "Metro Card Beta" + (" " * 60) + "200.00 DR",
+        "04 Nov 2026" + (" " * 70) + "Grocery Mart Gamma" + (" " * 60) + "850.00 DR",
+        "05 Nov 2026" + (" " * 70) + "Freelance Delta" + (" " * 60) + "5000.00 CR",
+    ])
+
+    prompts_seen = []
+
+    def fake_ollama(prompt, generation_config=None):
+        prompts_seen.append(prompt)
+        # Ensure huge 70-space padding was compacted to " | " before hitting Ollama
+        assert (" " * 20) not in prompt
+        row_lines = [l for l in prompt.splitlines() if l.startswith("ROW ")]
+        # Simulate qwen3:1.7b missing a row on a 4-row batch, then succeeding once split into 2-row halves!
+        if len(row_lines) >= 4:
+            return SimpleNamespace(
+                text=json.dumps({"transactions": [
+                    {"date": "2026-11-02", "amount": 150.0, "description": "Coffee Shop Alpha", "category": "Food", "type": "EXPENSE"},
+                    {"date": "2026-11-03", "amount": 200.0, "description": "Metro Card Beta", "category": "Transportation", "type": "EXPENSE"},
+                ]}),
+                usage_metadata=SimpleNamespace(prompt_token_count=40, candidates_token_count=20, total_token_count=60),
+            )
+        parsed = []
+        for rl in row_lines:
+            if "Alpha" in rl:
+                parsed.append({"date": "2026-11-02", "amount": 150.0, "description": "Coffee Shop Alpha", "category": "Food", "type": "EXPENSE"})
+            elif "Beta" in rl:
+                parsed.append({"date": "2026-11-03", "amount": 200.0, "description": "Metro Card Beta", "category": "Transportation", "type": "EXPENSE"})
+            elif "Gamma" in rl:
+                parsed.append({"date": "2026-11-04", "amount": 850.0, "description": "Grocery Mart Gamma", "category": "Food", "type": "EXPENSE"})
+            elif "Delta" in rl:
+                parsed.append({"date": "2026-11-05", "amount": 5000.0, "description": "Freelance Delta", "category": "Paycheck", "type": "INCOME"})
+        return SimpleNamespace(
+            text=json.dumps({"transactions": parsed}),
+            usage_metadata=SimpleNamespace(prompt_token_count=30, candidates_token_count=25, total_token_count=55),
+        )
+
+    pdf_path = tmp_path / "Custom_2026-11.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4 dummy")
+    with patch("statement_agent.pdf_needs_password", return_value=False), \
+         patch("local_documents.pdf_pages", return_value=[(1, raw_page)]), \
+         patch("database.DatabaseManager.format_learned_rules_prompt", return_value=""), \
+         patch("ollama_model.OllamaModel.generate_content", side_effect=fake_ollama):
+        stmt = statement_agent.StatementExtractor().extract(str(pdf_path))
+
+    assert len(stmt.transactions) == 4
+    assert [tx.amount for tx in stmt.transactions] == [150.0, 200.0, 850.0, 5000.0]
+    # 1 initial 4-row attempt (missed 2 rows) + 2 split 2-row calls = 3 total calls, zero failure!
+    assert len(prompts_seen) == 3
+    assert all(tx.requires_human_review is True and tx.confidence == 0.0 for tx in stmt.transactions)
+
+
+def test_rag_guided_ollama_categorization_preserves_vector_matches_and_degrades_cleanly(local_runtime_env):
+    from models import ReceiptData
+
+    # 1. Already strong vector match (91%) -> must be untouched
+    tx_vec = ReceiptData(date="2026-11-01", amount=320.0, description="POS BLUE TOKAI", category="Food", type="EXPENSE", confidence=91.0)
+    tx_vec.requires_human_review = False
+    # 2. Matches deterministic merchant rule (Rent) -> pre-filled at 78% with review ON
+    tx_rule = ReceiptData(date="2026-11-02", amount=6000.0, description="UPI/LANDLORD/Rent Nov", category="Other", type="EXPENSE", confidence=0.0)
+    # 3. Unknown merchant -> sent to RAG-guided Ollama classifier
+    tx_unknown = ReceiptData(date="2026-11-03", amount=499.0, description="811 SUPER PROGRAM FEE", category="Other", type="EXPENSE", confidence=0.0)
+    # 4. Income row with expense-like word ("food refund") -> must NOT get expense-only category from regex
+    tx_inc = ReceiptData(date="2026-11-04", amount=120.0, description="UPI/SWIGGY REFUND", category="Other", type="INCOME", confidence=0.0)
+
+    canonical = {"food": "Food", "rent": "Rent", "personal": "Personal", "bonus": "Bonus", "other": "Other", "transfer": "Transfer"}
+    ollama_prompts = []
+
+    def fake_ollama(prompt, generation_config=None):
+        ollama_prompts.append(prompt)
+        return SimpleNamespace(
+            text=json.dumps({"classifications": [
+                {"idx": 1, "category": "Personal", "is_self_transfer": False},
+                {"idx": 2, "category": "Other", "is_self_transfer": False},
+            ]}),
+            usage_metadata=SimpleNamespace(prompt_token_count=50, candidates_token_count=20, total_token_count=70),
+        )
+
+    with patch.object(statement_rag, "_collect_rag_few_shot_hints", return_value=["[EXPENSE] BANK PROGRAM FEE -> Personal"]), \
+         patch("ollama_model.OllamaModel.generate_content", side_effect=fake_ollama):
+        stats = statement_rag.suggest_categories_with_rules_and_ollama(
+            MagicMock(), [tx_vec, tx_rule, tx_unknown, tx_inc], canonical_cats=canonical
+        )
+
+    assert stats == {"rule_suggested": 1, "ollama_suggested": 1}
+    assert tx_vec.category == "Food" and tx_vec.confidence == 91.0 and tx_vec.requires_human_review is False
+    assert tx_rule.category == "Rent" and tx_rule.confidence == 78.0 and tx_rule.requires_human_review is True
+    assert tx_unknown.category == "Personal" and tx_unknown.confidence == 70.0 and tx_unknown.requires_human_review is True
+    assert tx_inc.category == "Other"
+    assert len(ollama_prompts) == 1
+    assert "RAG examples" in ollama_prompts[0]
+    assert "BANK PROGRAM FEE -> Personal" in ollama_prompts[0]
+    assert "POS BLUE TOKAI" not in ollama_prompts[0]  # Already vector-matched -> skipped
+
+    # Non-fatal degradation when Ollama is offline
+    tx_offline = ReceiptData(date="2026-11-05", amount=750.0, description="MYSTERY SHOP XYZ", category="Other", type="EXPENSE", confidence=0.0)
+    with patch.object(statement_rag, "_collect_rag_few_shot_hints", return_value=[]), \
+         patch("ollama_model.OllamaModel.generate_content", side_effect=RuntimeError("Ollama down")):
+        res_off = statement_rag.suggest_categories_with_rules_and_ollama(
+            MagicMock(), [tx_offline], canonical_cats=canonical
+        )
+    assert res_off == {"rule_suggested": 0, "ollama_suggested": 0}
+    assert tx_offline.category == "Other"
+
+
+
 
 

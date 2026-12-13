@@ -176,9 +176,15 @@ def _process_file(file_path_or_uri: str, pdf_password: str, tracer: AgentTracer)
             # Pages where fewer rows were read than the page text shows (DEC-060).
             user_messages.extend(f"⚠️ {note}" for note in getattr(agent, "coverage_notes", []))
 
-            # Fetch valid categories from the database
+            # Fetch valid categories from the database (preserve canonical casing when available)
             with db_manager.pool.connect() as conn:
-                valid_cats = {row[0] for row in conn.execute(sqlalchemy.text("select lower(name) FROM categories")).fetchall()}
+                raw_cat_rows = conn.execute(sqlalchemy.text("select name FROM categories")).fetchall()
+                valid_cats = {str(row[0]).strip().lower() for row in raw_cat_rows if row and row[0]}
+                canonical_cats = {
+                    str(row[0]).strip().lower(): str(row[0]).strip()
+                    for row in raw_cat_rows
+                    if row and row[0]
+                }
 
             flagged_count = 0
             learned_applied = 0
@@ -206,7 +212,9 @@ def _process_file(file_path_or_uri: str, pdf_password: str, tracer: AgentTracer)
                     if getattr(tx, 'is_self_transfer', False):
                         tx.category = "Transfer"
                         tx.transaction_type = "TRANSFER"
-                        tx.requires_human_review = config.LOCAL_RUNTIME
+                        tx.requires_human_review = (
+                            config.LOCAL_RUNTIME and float(getattr(tx, "confidence", 0.0) or 0.0) < 85.0
+                        )
                         user_messages.append(f"Self-transfer detected: {tx.description} (₹{tx.amount})")
                         continue
 
@@ -233,6 +241,20 @@ def _process_file(file_path_or_uri: str, pdf_password: str, tracer: AgentTracer)
                         )
                         tracer.add_attributes(vec_span, vec_stats)
 
+                # 5. Deterministic merchant regex + RAG-guided local Ollama suggestions for leftover rows
+                assist_stats = {"rule_suggested": 0, "ollama_suggested": 0}
+                if config.LOCAL_RUNTIME and vector_candidates:
+                    import statement_rag
+
+                    with tracer.start_span("clarification_agent.local_rag_suggest", {"rows": len(vector_candidates)}) as assist_span:
+                        assist_stats = statement_rag.suggest_categories_with_rules_and_ollama(
+                            db_manager.pool,
+                            vector_candidates,
+                            valid_cats=valid_cats,
+                            canonical_cats=canonical_cats or None,
+                        )
+                        tracer.add_attributes(assist_span, assist_stats)
+
                 for tx in vector_candidates:
                     safe_cat = (tx.category or "").strip().lower()
                     if tx.confidence < 85.0 or safe_cat not in valid_cats:
@@ -251,6 +273,11 @@ def _process_file(file_path_or_uri: str, pdf_password: str, tracer: AgentTracer)
             if vec_stats["suggested"] > 0:
                 user_messages.append(
                     f"Pre-filled category suggestions for {vec_stats['suggested']} transaction(s) via vector similarity (awaiting review)."
+                )
+            total_assisted = assist_stats["rule_suggested"] + assist_stats["ollama_suggested"]
+            if total_assisted > 0:
+                user_messages.append(
+                    f"Pre-filled category suggestions for {total_assisted} new merchant transaction(s) via rules & RAG-guided local AI (awaiting review)."
                 )
             if flagged_count > 0:
                 user_messages.append(f"Flagged {flagged_count} transactions requiring human review.")
