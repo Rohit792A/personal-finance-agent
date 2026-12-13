@@ -59,11 +59,11 @@ ENABLE_STATEMENT_RAG = LOCAL_RUNTIME and os.getenv("ENABLE_STATEMENT_RAG", "1").
 }
 
 if LOCAL_RUNTIME:
-    # Ignore inherited deployment flags when running the local application.
+    # Ignore inherited cloud-only deployment flags when running the local application.
     for _cloud_flag in (
         "INSTANCE_CONNECTION_NAME", "STATEMENT_BUCKET", "MODEL_ARMOR_TEMPLATE",
         "SDP_ENABLED", "ENABLE_CLOUD_TRACE", "ENABLE_VERTEX_CONTEXT_CACHE",
-        "ENABLE_GMAIL_BACKGROUND_WORKER", "INTERNAL_AUDIENCE",
+        "INTERNAL_AUDIENCE",
     ):
         os.environ[_cloud_flag] = ""
 
@@ -219,8 +219,15 @@ STATEMENT_BUCKET = os.getenv("STATEMENT_BUCKET", "")
 
 # FastAPI's /docs and /openapi.json describe every route; off unless explicitly enabled.
 ENABLE_API_DOCS = os.getenv("ENABLE_API_DOCS", "0") == "1"
-# The old in-process hourly Gmail check. Off by default: Cloud Scheduler calls
-# /internal/gmail-sync instead, so two servers never sync at the same time.
+# Free Gmail IMAP Bank Sync in local mode (uses local .env App Password + data/monthly_statements/).
+# Enabled by default in personal local mode; opt out with ENABLE_LOCAL_GMAIL_SYNC=0.
+ENABLE_LOCAL_GMAIL_SYNC = (
+    LOCAL_RUNTIME
+    and (not IS_DEMO)
+    and os.getenv("ENABLE_LOCAL_GMAIL_SYNC", "1").strip().lower() not in {"0", "false", "off", "no"}
+)
+# In-process hourly Gmail background check. Opt-in (ENABLE_GMAIL_BACKGROUND_WORKER=1) locally
+# when keeping `scripts/run_local.py` running; off on Cloud Run where Cloud Scheduler calls /internal/gmail-sync.
 ENABLE_GMAIL_BACKGROUND_WORKER = os.getenv("ENABLE_GMAIL_BACKGROUND_WORKER", "0") == "1"
 
 

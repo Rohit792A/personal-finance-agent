@@ -100,6 +100,7 @@ def local_runtime_env(monkeypatch):
     monkeypatch.setattr(config, "LOCAL_AUTH_MODE", "firebase")
     monkeypatch.setattr(config, "LOCAL_ACCESS_KEY", "")
     monkeypatch.setattr(config, "ENABLE_STATEMENT_RAG", True)
+    monkeypatch.setattr(config, "ENABLE_LOCAL_GMAIL_SYNC", True)
     monkeypatch.setattr(config, "OLLAMA_URL", "http://127.0.0.1:11434")
     monkeypatch.setattr(config, "OLLAMA_MODEL", "qwen3:1.7b")
     monkeypatch.setattr(config, "OLLAMA_EMBED_MODEL", "all-minilm")
@@ -167,7 +168,7 @@ def test_local_mode_firebase_auth_verifies_jwt_and_blocks_cloud_only_routes(loca
     # Missing token -> 401
     assert client.get("/me").status_code == 401
 
-    # Valid Firebase Spark token -> 200 with owner identity & gmail_sync disabled
+    # Valid Firebase Spark token -> 200 with owner identity & free local Gmail sync enabled
     token = _firebase_jwt()
     headers = {"Authorization": f"Bearer {token}"}
     me = client.get("/me", headers=headers)
@@ -176,7 +177,7 @@ def test_local_mode_firebase_auth_verifies_jwt_and_blocks_cloud_only_routes(loca
     assert body["email"] == OWNER_EMAIL
     assert body["provider"] == "google.com"
     assert body["environment"] == "personal"
-    assert body["features"]["gmail_sync"] is False
+    assert body["features"]["gmail_sync"] is True
     assert body["features"]["ai"] is True
     assert body["features"]["uploads"] is True
     assert body["features"]["statement_rag"] is True
@@ -185,8 +186,7 @@ def test_local_mode_firebase_auth_verifies_jwt_and_blocks_cloud_only_routes(loca
     stranger = _firebase_jwt(email="stranger@example.com")
     assert client.get("/me", headers={"Authorization": f"Bearer {stranger}"}).status_code == 403
 
-    # Cloud-only routes return 403 in local mode
-    assert client.get("/api/gmail/settings", headers=headers).status_code == 403
+    # Cloud-only routes still return 403 in local mode
     assert client.post("/internal/gmail-sync", headers=headers).status_code == 403
     with patch("mcp.AgenticCFOOrchestrator", return_value=MagicMock()):
         assert client.post("/a2a/registry/sync-gcp", headers=headers).status_code == 403
@@ -205,7 +205,7 @@ def test_local_mode_key_auth_verifies_local_access_key(local_runtime_env, monkey
     assert ok.status_code == 200
     assert ok.json()["provider"] == "local"
     assert ok.json()["uid"] == "local-owner"
-    assert ok.json()["features"]["gmail_sync"] is False
+    assert ok.json()["features"]["gmail_sync"] is True
 
 
 def test_startup_secret_check_for_both_local_auth_modes(local_runtime_env, monkeypatch):
@@ -563,6 +563,7 @@ def test_statement_rag_defaults_on_in_local_runtime_and_opt_out_works():
 def test_startup_gracefully_warns_when_pgvector_is_not_enabled(local_runtime_env, monkeypatch):
     monkeypatch.setattr(config, "DATABASE_URL", "postgresql://postgres@127.0.0.1:5432/postgres")
     monkeypatch.setattr(config, "ENABLE_STATEMENT_RAG", True)
+    monkeypatch.setattr(config, "ENABLE_LOCAL_GMAIL_SYNC", True)
     fake_db = MagicMock()
     with patch("api.DatabaseManager", return_value=fake_db), \
          patch("statement_rag.initialize", side_effect=RuntimeError("Enable the vector extension")):
@@ -1109,6 +1110,99 @@ def test_pdf_ingestion_uses_vector_knn_to_boost_local_confidence(local_runtime_e
     assert saved_tx.confidence == 91.0
     assert saved_tx.requires_human_review is False
     assert any("Vector-matched 1 transaction(s)" in m for m in res["messages"])
+
+
+# ---------------------------------------------------------------------------
+# 10. Free Local Gmail Bank Sync (.env secrets, local PDF storage, zero GCP)
+# ---------------------------------------------------------------------------
+def test_local_gmail_sync_saves_secrets_to_env_and_opt_out_works(local_runtime_env, monkeypatch, tmp_path):
+    import gmail_sync
+    import secret_store
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("# local config\nDB_PASS=keepme\n", encoding="utf-8")
+    monkeypatch.setattr(secret_store, "LOCAL_ENV_FILE", env_file)
+    monkeypatch.delenv("GMAIL_APP_PASSWORD", raising=False)
+    monkeypatch.delenv("GMAIL_PDF_PASSWORD", raising=False)
+
+    # Newline injection & unknown keys are rejected
+    with pytest.raises(ValueError, match="Unsupported"):
+        secret_store.set_local_env_secret("DB_PASS", "evil")
+    with pytest.raises(ValueError, match="line breaks"):
+        secret_store.set_local_env_secret("GMAIL_APP_PASSWORD", "abcd\nEVIL=1")
+
+    # Save settings in local mode verifies IMAP and writes passwords to .env (never Secret Manager)
+    fake_imap = MagicMock()
+    fake_db = MagicMock()
+    fake_conn = MagicMock()
+    fake_conn.execute.return_value.fetchone.return_value = None
+    fake_db.pool.connect.return_value.__enter__.return_value = fake_conn
+    fake_db.pool.begin.return_value.__enter__.return_value = fake_conn
+
+    service = gmail_sync.GmailBankSyncService.__new__(gmail_sync.GmailBankSyncService)
+    service.db = fake_db
+
+    with patch.object(gmail_sync.imaplib, "IMAP4_SSL", return_value=fake_imap), \
+         patch.object(secret_store, "set_secret", side_effect=AssertionError("Must not call Secret Manager locally")):
+        service.save_settings(
+            email_address="owner@example.com",
+            app_password="abcd efgh ijkl mnop",
+            pdf_password="MYPDF123",
+            auto_sync_enabled=True,
+            sync_interval_hours=24,
+        )
+
+    env_content = env_file.read_text(encoding="utf-8")
+    assert "DB_PASS=keepme" in env_content
+    assert 'GMAIL_APP_PASSWORD="abcdefghijklmnop"' in env_content
+    assert 'GMAIL_PDF_PASSWORD="MYPDF123"' in env_content
+    assert os.environ["GMAIL_APP_PASSWORD"] == "abcdefghijklmnop"
+    assert os.environ["GMAIL_PDF_PASSWORD"] == "MYPDF123"
+
+    # Opt-out flag disables /api/gmail/* cleanly with 403
+    client = TestClient(api.app, raise_server_exceptions=False)
+    headers = {"Authorization": f"Bearer {_firebase_jwt()}"}
+    with patch("api.GmailBankSyncService") as mock_svc_cls:
+        mock_svc_cls.return_value.get_settings.return_value = {"configured": True, "email_address": "owner@example.com"}
+        assert client.get("/api/gmail/settings", headers=headers).status_code == 200
+
+    monkeypatch.setattr(config, "ENABLE_LOCAL_GMAIL_SYNC", False)
+    assert client.get("/api/gmail/settings", headers=headers).status_code == 403
+    assert client.get("/me", headers=headers).json()["features"]["gmail_sync"] is False
+
+
+def test_local_gmail_legacy_gcs_statement_gives_clear_message(local_runtime_env):
+    import gmail_sync
+
+    client = TestClient(api.app, raise_server_exceptions=False)
+    headers = {"Authorization": f"Bearer {_firebase_jwt()}"}
+
+    fake_db = MagicMock()
+    fake_conn = MagicMock()
+    fake_conn.execute.return_value.fetchone.return_value = (
+        "Kotak_2026-08.pdf",
+        "gs://old-pfa-bucket/2026-08/Kotak_2026-08.pdf",
+    )
+    fake_db.pool.connect.return_value.__enter__.return_value = fake_conn
+
+    with patch("api.DatabaseManager", return_value=fake_db):
+        resp = client.get("/api/gmail/statements/99/download", headers=headers)
+        assert resp.status_code == 404
+        assert "legacy Cloud Storage" in resp.json()["detail"]
+
+    # Unlock also returns a clear error instead of touching GCS
+    service = gmail_sync.GmailBankSyncService.__new__(gmail_sync.GmailBankSyncService)
+    service.db = fake_db
+    fake_conn.execute.return_value.fetchone.return_value = (
+        99,
+        "Kotak_2026-08.pdf",
+        "gs://old-pfa-bucket/2026-08/Kotak_2026-08.pdf",
+        "Kotak Mahindra Bank",
+        "2026-08",
+    )
+    with pytest.raises(ValueError, match="legacy Cloud Storage"):
+        service.unlock_and_sync_statement(99, "secret")
+
 
 
 

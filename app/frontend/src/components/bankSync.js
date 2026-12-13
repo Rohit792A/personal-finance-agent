@@ -209,7 +209,11 @@ export function initBankSyncComponent(container, { onSyncSuccess } = {}) {
                   class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-indigo-500 font-mono"
                 />
                 <p class="text-[11px] text-emerald-400/90">
-                  🛡️ Zero PII Leakage: Gmail's server filters strictly by these exact sender addresses before returning any message—personal emails are never accessed.
+                  🛡️ Zero PII Leakage: Gmail's server filters strictly by these exact sender addresses before returning any message—personal emails are never accessed.${
+                    import.meta.env.MODE === 'local-app'
+                      ? ' In local mode your App Password is saved only in your laptop&apos;s git-ignored .env file (zero paid GCP services).'
+                      : ''
+                  }
                 </p>
               </div>
 
@@ -387,15 +391,29 @@ export function initBankSyncComponent(container, { onSyncSuccess } = {}) {
                         </div>
 
                         <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80">
-                          <button
-                            type="button"
-                            data-download-stmt="${escapeHtml(st.id)}"
-                            data-file-name="${escapeHtml(st.file_name || '')}"
-                            class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60 disabled:cursor-wait"
-                          >
-                            <span aria-hidden="true">⬇️</span>
-                            <span>Download PDF</span>
-                          </button>
+                          ${
+                            st.stored_locally === false && st.available === false
+                              ? `
+                            <span
+                              title="Older statement archived in legacy Cloud Storage. Re-sync Gmail or upload locally to store a copy in data/monthly_statements/."
+                              class="px-3 py-1.5 rounded-lg bg-slate-900 text-slate-500 text-xs font-medium border border-slate-800 inline-flex items-center gap-1.5"
+                            >
+                              <span aria-hidden="true">☁️</span>
+                              <span>Legacy Cloud Copy</span>
+                            </span>
+                          `
+                              : `
+                            <button
+                              type="button"
+                              data-download-stmt="${escapeHtml(st.id)}"
+                              data-file-name="${escapeHtml(st.file_name || '')}"
+                              class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60 disabled:cursor-wait"
+                            >
+                              <span aria-hidden="true">⬇️</span>
+                              <span>Download PDF</span>
+                            </button>
+                          `
+                          }
 
                           ${
                             st.is_encrypted

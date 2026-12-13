@@ -21,11 +21,15 @@ Notes:
 import base64
 import logging
 import os
+from pathlib import Path
 import threading
 import time
 from typing import Dict, Optional, Tuple
 
 import config
+
+LOCAL_ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
+_ALLOWED_LOCAL_ENV_SECRETS = frozenset({"GMAIL_APP_PASSWORD", "GMAIL_PDF_PASSWORD"})
 
 if not config.LOCAL_RUNTIME:
     import google.auth
@@ -211,6 +215,51 @@ def set_secret(name: str, value: str, disable_previous: bool = True) -> str:
         _cache[name] = (time.monotonic(), value)
     logger.info("Stored a new version of secret '%s'.", name)
     return new_version
+
+
+def set_local_env_secret(env_var: str, value: str) -> Path:
+    """Persists an allowlisted local secret into the git-ignored project `.env` file.
+
+    Used in `APP_RUNTIME=local` so Gmail IMAP credentials never touch Google Secret Manager
+    or Supabase PostgreSQL. Rejects newlines to prevent `.env` injection and never logs values.
+    """
+    if env_var not in _ALLOWED_LOCAL_ENV_SECRETS:
+        raise ValueError(f"Unsupported local secret key '{env_var}'.")
+    clean = str(value or "").strip()
+    if not clean:
+        raise ValueError(f"Refusing to store an empty value for '{env_var}'.")
+    if "\n" in clean or "\r" in clean:
+        raise ValueError(f"Secret '{env_var}' cannot contain line breaks.")
+
+    env_path = Path(LOCAL_ENV_FILE)
+    existing_lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
+    rendered = f'{env_var}="{clean.replace(chr(34), chr(92) + chr(34))}"'
+    updated_lines = []
+    replaced = False
+    for line in existing_lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            key, _ = stripped.split("=", 1)
+            if key.strip() == env_var:
+                if not replaced:
+                    updated_lines.append(rendered)
+                    replaced = True
+                continue
+        updated_lines.append(line)
+    if not replaced:
+        updated_lines.append(rendered)
+
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    env_path.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
+    try:
+        os.chmod(env_path, 0o600)
+    except OSError:
+        pass
+
+    os.environ[env_var] = clean
+    clear_cache()
+    logger.info("Updated local secret '%s' in %s.", env_var, env_path.name)
+    return env_path
 
 
 def clear_cache() -> None:

@@ -165,11 +165,14 @@ def current_user(request: Request) -> AuthUser:
 
 
 def require_gmail_enabled() -> None:
-    """Gmail sync only exists in the personal environment; the demo holds no Gmail access."""
+    """Gmail sync runs in personal mode (both cloud and local IMAP); the demo holds no Gmail access."""
     if config.IS_DEMO:
         raise HTTPException(status_code=403, detail="Gmail sync is turned off in the demo.")
-    if config.LOCAL_RUNTIME:
-        raise HTTPException(status_code=403, detail="Gmail sync is disabled in local mode.")
+    if config.LOCAL_RUNTIME and not config.ENABLE_LOCAL_GMAIL_SYNC:
+        raise HTTPException(
+            status_code=403,
+            detail="Gmail sync is disabled in local mode (ENABLE_LOCAL_GMAIL_SYNC=0).",
+        )
 
 
 def _ai_usage_today() -> Dict[str, int]:
@@ -326,7 +329,7 @@ def get_me(user: AuthUser = Depends(current_user)):
         "provider": user.provider,
         "environment": config.APP_ENV,
         "features": {
-            "gmail_sync": not (config.IS_DEMO or config.LOCAL_RUNTIME),
+            "gmail_sync": (not config.IS_DEMO) and (not config.LOCAL_RUNTIME or config.ENABLE_LOCAL_GMAIL_SYNC),
             "uploads": config.AI_DAILY_LIMITS.get("upload", 1) > 0,
             "ai": True,
             "statement_rag": config.ENABLE_STATEMENT_RAG,
@@ -2147,15 +2150,28 @@ def get_exported_gmail_statements():
 
 @app.get("/api/gmail/statements/{stmt_id}/download", dependencies=[Depends(require_gmail_enabled)])
 def download_exported_statement_pdf(stmt_id: int):
-    """Downloads an exported monthly bank statement PDF (from the private bucket on Cloud Run)."""
+    """Downloads an exported monthly bank statement PDF (from local disk in local mode, or private bucket on Cloud Run)."""
     db = DatabaseManager()
-    with db.pool.connect() as conn:
-        row = conn.execute(sqlalchemy.text(
-            "SELECT file_name, file_path FROM exported_statement_pdfs WHERE id = :id LIMIT 1"
-        ), {"id": stmt_id}).fetchone()
-    if not row or not statement_store.exists(row[1]):
+    try:
+        with db.pool.connect() as conn:
+            row = conn.execute(sqlalchemy.text(
+                "SELECT file_name, file_path FROM exported_statement_pdfs WHERE id = :id LIMIT 1"
+            ), {"id": stmt_id}).fetchone()
+    finally:
+        db.close()
+    if not row:
         raise HTTPException(status_code=404, detail="Exported PDF statement not found.")
     file_name, location = row[0], row[1]
+    if config.LOCAL_RUNTIME and str(location or "").startswith(statement_store.GCS_SCHEME):
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                "This older statement PDF is stored in legacy Cloud Storage (gs://...). "
+                "Re-sync Gmail or upload the PDF locally to keep a copy under data/monthly_statements/."
+            ),
+        )
+    if not statement_store.exists(location):
+        raise HTTPException(status_code=404, detail="Exported PDF statement not found.")
     if not location.startswith(statement_store.GCS_SCHEME):
         return FileResponse(location, media_type="application/pdf", filename=file_name)
     safe_name = re.sub(r'[^A-Za-z0-9._ ()-]', "_", os.path.basename(file_name)) or "statement.pdf"

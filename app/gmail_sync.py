@@ -20,7 +20,9 @@ Features:
    transaction instead of being counted twice.
 """
 
+import hashlib
 import os
+from pathlib import Path
 import re
 import shutil
 import imaplib
@@ -36,6 +38,7 @@ import sqlalchemy
 
 # app/ is the import root everywhere (Cloud Shell, tests and the Docker image), so modules are
 # imported by their plain names. The old `app.`-prefixed imports crashed the container (DEC-025).
+import config
 from database import DatabaseManager
 from models import ReceiptData
 import secret_store
@@ -552,11 +555,18 @@ class GmailBankSyncService:
                 "(generate one at myaccount.google.com/apppasswords)."
             )
 
-        # Store changed credentials in Secret Manager (verified above), never in the database.
+        # Store changed credentials safely (local git-ignored .env in local mode, Secret Manager in legacy cloud),
+        # never in Supabase PostgreSQL.
         if pw_clean != existing_pw:
-            secret_store.set_secret(GMAIL_APP_PASSWORD_SECRET, pw_clean)
+            if config.LOCAL_RUNTIME:
+                secret_store.set_local_env_secret("GMAIL_APP_PASSWORD", pw_clean)
+            else:
+                secret_store.set_secret(GMAIL_APP_PASSWORD_SECRET, pw_clean)
         if pdf_pw_clean and pdf_pw_clean != existing_pdf_pw:
-            secret_store.set_secret(STATEMENT_PASSWORDS_SECRET, pdf_pw_clean)
+            if config.LOCAL_RUNTIME:
+                secret_store.set_local_env_secret("GMAIL_PDF_PASSWORD", pdf_pw_clean)
+            else:
+                secret_store.set_secret(STATEMENT_PASSWORDS_SECRET, pdf_pw_clean)
 
         with self.db.pool.begin() as conn:
             conn.execute(sqlalchemy.text("""
@@ -728,7 +738,7 @@ class GmailBankSyncService:
                             description=parsed_alert["narration"],
                             category=category,
                             type=trans_type,
-                            confidence=95.0,
+                            confidence=0.0 if category == "Other" else 95.0,
                             is_self_transfer=is_self,
                             requires_human_review=(category == "Other"),
                         )
@@ -742,9 +752,30 @@ class GmailBankSyncService:
 
             saved_alert_ids = []
             if alert_receipts:
+                if config.ENABLE_STATEMENT_RAG:
+                    try:
+                        import statement_rag
+
+                        with self.db.pool.connect() as conn:
+                            valid_cats = {
+                                row[0]
+                                for row in conn.execute(sqlalchemy.text("SELECT LOWER(name) FROM categories")).fetchall()
+                            }
+                        statement_rag.apply_vector_categorization(
+                            self.db.pool, alert_receipts, valid_cats=valid_cats
+                        )
+                    except Exception as vec_err:
+                        logger.debug("Gmail alert vector categorization skipped (%s).", type(vec_err).__name__)
                 saved_alert_ids = self.db.save_transactions_batch(
                     alert_receipts, gcs_uri="gmail://strict-bank-alerts"
                 )
+                if config.ENABLE_STATEMENT_RAG and saved_alert_ids:
+                    try:
+                        import statement_rag
+
+                        statement_rag.sync_after_mutation(self.db.pool, transaction_ids=saved_alert_ids)
+                    except Exception as sync_err:
+                        logger.debug("Gmail alert vector sync skipped (%s).", type(sync_err).__name__)
 
             if newly_processed_emails:
                 with self.db.pool.begin() as conn:
@@ -846,6 +877,20 @@ class GmailBankSyncService:
                                 break
                     if imported_count == 0:
                         imported_count = 1
+                    if config.ENABLE_STATEMENT_RAG:
+                        try:
+                            import statement_rag
+
+                            if export_path.lower().endswith(".pdf"):
+                                statement_rag.initialize(self.db.pool)
+                                statement_rag.index_pdf(
+                                    self.db.pool, Path(export_path), hashlib.sha256(file_bytes).hexdigest()
+                                )
+                            saved_stmt_ids = res.get("saved_ids", []) if isinstance(res, dict) else []
+                            if saved_stmt_ids:
+                                statement_rag.sync_after_mutation(self.db.pool, transaction_ids=saved_stmt_ids)
+                        except Exception as rag_err:
+                            logger.debug("Gmail statement RAG sync skipped (%s).", type(rag_err).__name__)
                 except Exception as e:
                     logger.warning(f"Exported PDF {export_filename} could not be parsed yet: {e}")
                     sync_status = "EXPORTED_ONLY"
@@ -938,12 +983,16 @@ class GmailBankSyncService:
                 by_month: Dict[str, List[Dict[str, Any]]] = {}
 
                 for r in rows:
+                    file_loc = str(r[4] or "")
+                    stored_locally = not file_loc.startswith(statement_store.GCS_SCHEME)
                     item = {
                         "id": int(r[0]),
                         "month_key": r[1],
                         "bank_name": r[2],
                         "file_name": r[3],
                         "file_path": r[4],
+                        "stored_locally": stored_locally,
+                        "available": statement_store.exists(file_loc),
                         "email_subject": r[5],
                         "email_date": str(r[6]) if r[6] else None,
                         "is_encrypted": bool(r[7]),
@@ -987,6 +1036,11 @@ class GmailBankSyncService:
             raise ValueError(f"Statement PDF #{stmt_id} not found.")
 
         location = row[2]
+        if config.LOCAL_RUNTIME and str(location or "").startswith(statement_store.GCS_SCHEME):
+            raise ValueError(
+                f"'{row[1]}' is stored in legacy Cloud Storage (gs://...). "
+                "Re-sync Gmail or upload the PDF manually to import it locally."
+            )
         if not statement_store.exists(location):
             raise ValueError(f"The exported statement file is missing from storage ({row[1]}).")
 
@@ -1008,6 +1062,22 @@ class GmailBankSyncService:
             except Exception:
                 self._mark_statement_status(stmt_id, "IMPORT_FAILED")
                 raise
+
+            if config.ENABLE_STATEMENT_RAG:
+                try:
+                    import statement_rag
+
+                    if str(local_path).lower().endswith(".pdf"):
+                        pdf_path = Path(local_path)
+                        statement_rag.initialize(self.db.pool)
+                        statement_rag.index_pdf(
+                            self.db.pool, pdf_path, hashlib.sha256(pdf_path.read_bytes()).hexdigest()
+                        )
+                    saved_stmt_ids = res.get("saved_ids", []) if isinstance(res, dict) else []
+                    if saved_stmt_ids:
+                        statement_rag.sync_after_mutation(self.db.pool, transaction_ids=saved_stmt_ids)
+                except Exception as rag_err:
+                    logger.debug("Unlocked statement RAG sync skipped (%s).", type(rag_err).__name__)
 
         summary = res.get("summary") if isinstance(res, dict) else None
         messages = list(res.get("messages") or []) if isinstance(res, dict) else []

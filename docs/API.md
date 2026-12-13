@@ -188,9 +188,9 @@ Before a chat message reaches the model, it is screened for prompt injection (lo
 - **In `APP_RUNTIME=local` (primary):** `FinancialAdvisor._local_chat()` fetches verified ledger metrics via MCP (scoping to any `YYYY-MM` found in the question or passed by Jarvis), retrieves up to 5 closest redacted excerpts (`distance <= 0.68`) merged across **both** per-transaction vectors and statement/ledger chunks when `ENABLE_STATEMENT_RAG=1`, sends the last 2 redacted turns to local **Ollama** (`OLLAMA_MODEL`), restores PII tokens, and appends a `**Retrieved ledger & statement evidence**` citation list (`[S1]`–`[S5]`). If Ollama is unreachable, it returns a clear availability message (`200`).
 - **In `APP_RUNTIME=legacy`:** The advisor picks a Gemini tier (`MODEL_LITE`, `MODEL_NAME`, or `MODEL_PRO`). A message that fails the injection screen returns `200` with a security-policy notice (or `500` on unexpected errors).
 
-### Gmail bank sync (legacy cloud personal mode only)
+### Gmail bank sync (personal mode: free local IMAP & legacy cloud)
 
-All of these return `403` in both `APP_RUNTIME=local` (`Gmail sync is disabled in local mode.`) and the demo (`Gmail sync is turned off in the demo.`).
+All of these return `403` in the demo (`Gmail sync is turned off in the demo.`) or when `ENABLE_LOCAL_GMAIL_SYNC=0` in local mode. In `APP_RUNTIME=local`, credentials are stored in your local git-ignored `.env` (`GMAIL_APP_PASSWORD`, `GMAIL_PDF_PASSWORD` — never in Supabase or Secret Manager) and exported statement PDFs are saved locally under `data/monthly_statements/<YYYY-MM>/`.
 
 | Method | Path | Description |
 | --- | --- | --- |

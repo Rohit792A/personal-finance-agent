@@ -84,8 +84,8 @@ def _batch_counts(summary) -> dict:
 
 
 def _saved_statement_passwords() -> list[str]:
-    """The statement PDF passwords saved for Bank Sync (Secret Manager; personal backend only)."""
-    if config.IS_DEMO or config.LOCAL_RUNTIME:
+    """The statement PDF passwords saved for Bank Sync (.env in local mode, Secret Manager in legacy cloud)."""
+    if config.IS_DEMO:
         return []
     from gmail_sync import _load_statement_passwords  # lazy: Gmail sync isn't needed for most uploads
 
