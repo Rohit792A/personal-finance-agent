@@ -282,6 +282,8 @@ class StatementExtractor:
         self.pages_read = 0
         try:
             if config.LOCAL_RUNTIME:
+                from ollama_model import OllamaModel
+
                 self.model = OllamaModel()
             else:
                 vertexai.init(project=PROJECT_ID, location=LOCATION)

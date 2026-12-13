@@ -18,6 +18,11 @@ interface ImportMetaEnv {
   readonly VITE_VIDEO_URL?: string;
   /** Normal builds: the recorded demo's address, offered when the backend can't be reached. */
   readonly VITE_RECORDED_DEMO_URL?: string;
+  /**
+   * Local app build (`npm run build:local` / `--mode local-app`): '' (default) keeps free Firebase
+   * Spark sign-in (Google / email+password); 'key' switches to the offline local access key screen.
+   */
+  readonly VITE_LOCAL_AUTH_MODE?: string;
 }
 
 interface ImportMeta {

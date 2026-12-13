@@ -8,7 +8,7 @@ import { defineConfig, loadEnv, type Plugin, type ProxyOptions } from 'vite';
  * Vite forwards these paths to BACKEND_URL. Keys starting with ^ are regular expressions.
  */
 const BACKEND_ROUTES =
-  '^/(?:me|health|upload|transactions|analytics|recurring|forecast|budgets|insights|api|eval|mcp|a2a|agents|telemetry|internal|docs|redoc|openapi\\.json)(?:[/?]|$)';
+  '^/(?:me|health|upload|transactions|analytics|recurring|forecast|budgets|insights|rag|api|eval|mcp|a2a|agents|telemetry|internal|docs|redoc|openapi\\.json)(?:[/?]|$)';
 
 /**
  * Some app pages share a path with an API route (/transactions, /analytics, /budgets, /forecast,
@@ -53,6 +53,7 @@ function recordedDemoEntry(): Plugin {
 export default defineConfig(({ command, mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
   const localApp = mode === 'local-app';
+  const localAuthMode = localApp && env.VITE_LOCAL_AUTH_MODE?.trim().toLowerCase() === 'key' ? 'key' : '';
   const host = localApp ? '127.0.0.1' : '0.0.0.0';
   const backendUrl = env.BACKEND_URL ?? `http://127.0.0.1:${env.BACKEND_PORT ?? '8080'}`;
   // Recorded demo (src/recorded/mode.ts): `--mode recorded` (npm run build:recorded) or VITE_RECORDED_DEMO=1.
@@ -87,9 +88,12 @@ export default defineConfig(({ command, mode }) => {
     base: recordedDemo ? basePath(env.PAGES_BASE_PATH ?? DEFAULT_PAGES_BASE_PATH) : '/',
     // The recorded fixtures (recorded-demo/recorded/*.json) are copied into recorded demo builds only.
     publicDir: recordedDemo ? 'recorded-demo' : 'public',
-    // Always defined, so `import.meta.env.VITE_RECORDED_DEMO === '1'` is a constant and normal builds
-    // leave the recorded demo's code out.
-    define: { 'import.meta.env.VITE_RECORDED_DEMO': JSON.stringify(recordedDemo ? '1' : '') },
+    // Always defined, so `import.meta.env.VITE_RECORDED_DEMO === '1'` and `VITE_LOCAL_AUTH_MODE === 'key'`
+    // are compile-time constants and unused auth/demo code is tree-shaken out.
+    define: {
+      'import.meta.env.VITE_RECORDED_DEMO': JSON.stringify(recordedDemo ? '1' : ''),
+      'import.meta.env.VITE_LOCAL_AUTH_MODE': JSON.stringify(localAuthMode),
+    },
     plugins: [
       react(),
       ...(recordedDemo ? [recordedDemoEntry()] : []),

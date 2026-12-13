@@ -1,7 +1,12 @@
 # Personal Finance AI: Frontend Guide
 
 The frontend is a **React 19 + TypeScript** single-page app built with **Vite 5** and **Tailwind CSS 3**, with
-**Firebase Authentication** for sign-in and **react-router 7** for URL state. It is hosted on Firebase Hosting.
+**Firebase Authentication** (free Firebase Spark tier) for sign-in and **react-router 7** for URL state.
+It supports three build targets from one codebase:
+
+1. **Local Laptop App (`npm run build:local`, primary):** built with `--mode local-app`, served directly by local FastAPI (`scripts/run_local.py` on `http://localhost:8080`). Uses **Firebase Spark sign-in** by default (or an optional offline access-key screen when built with `VITE_LOCAL_AUTH_MODE=key`), routes all API calls same-origin (`baseUrl: ''`) to the local Ollama + Supabase backend, and increases `AI_TIMEOUT_MS` to `300_000` ms (5 min) for laptop CPU inference.
+2. **Legacy Cloud Build (`npm run build`):** hosted on Firebase Hosting, routing Google sign-in to Cloud Run `finance-backend` and demo password sign-in to `finance-backend-demo`.
+3. **Static Recorded Demo (`npm run build:recorded`):** hosted on GitHub Pages with zero backend, Firebase, or Ollama dependencies (section 11).
 
 Seven of the eight screens are still the original vanilla-JS components (`src/components/*.js`). Since Phase 1 they
 run inside the React shell with small integration hooks. The Agent Registry screen (`/agents`) is React.
@@ -30,8 +35,8 @@ app/frontend/
     ├── config/
     │   ├── firebase.ts        # Firebase web config (public by design) and the auth instance
     │   └── backends.ts        # sign-in method → backend URL; VITE_API_BASE_URL dev override
-    ├── auth/                  # AuthProvider (Firebase state), SignInScreen, error messages
-    ├── session/               # SessionProvider: picks the backend, binds the API client, loads /me
+    ├── auth/                  # AuthProvider (lazy FirebaseAuthProvider default + optional LocalAuthProvider key mode), SignInScreen, authErrors
+    ├── session/               # SessionProvider: picks the backend (same-origin in local-app, Cloud Run in legacy), binds API client, loads /me
     ├── shell/                 # AppShell, Sidebar, TopBar, PeriodPicker, SearchBox, UserMenu, DemoBanner,
     │                          # FeatureUnavailable, AgentRegistryScreen, MasterCopilotDock, NotFound,
     │                          # screens.ts, urlState.ts, useMonths.ts
@@ -61,9 +66,11 @@ app/frontend/
    so a deep link opens after sign-in. No backend request is made and the legacy code isn't loaded.
 2. **Sign-in:** "Continue with Google" (`signInWithPopup`; `authDomain` stays on `firebaseapp.com`) or the demo
    email and password form. Firebase error codes become short messages (`auth/authErrors.ts`).
-3. **Backend selection** (`config/backends.ts`), from the ID token's `firebase.sign_in_provider` claim:
-   - `google.com` → personal backend `https://finance-backend-328452160072.asia-northeast1.run.app`
-   - `password` → demo backend `https://finance-backend-demo-328452160072.asia-northeast3.run.app`
+3. **Backend selection** (`config/backends.ts`):
+   - In **`local-app` builds (`npm run build:local`)**: always returns `{ baseUrl: '', expected: null }` (same-origin `http://localhost:8080` served by `scripts/run_local.py`), regardless of whether you signed in with Firebase Google/password or the optional local access key (`VITE_LOCAL_AUTH_MODE=key`).
+   - In **legacy cloud builds (`npm run build`)**, from the ID token's `firebase.sign_in_provider` claim:
+     - `google.com` → personal backend `https://finance-backend-328452160072.asia-northeast1.run.app`
+     - `password` → demo backend `https://finance-backend-demo-328452160072.asia-northeast3.run.app`
 
    No email address is in the bundle; each backend enforces its own allowlist anyway.
 4. **`GET /me`** (`session/SessionProvider.tsx`): on success the shell renders with the account, environment,
@@ -71,7 +78,10 @@ app/frontend/
    sign-out button; other failures show "Couldn't connect to your workspace" with Try again.
 5. **Shell:** the sidebar, the top bar (period picker, search, theme toggle, user menu) and, in the demo, the
    "Demo · sample data, resets nightly" banner. Screens whose feature is off (`me.features`) show a
-   `FeatureUnavailable` panel instead of loading the legacy screen; in the demo that is Bank Sync.
+   `FeatureUnavailable` panel instead of loading the legacy screen; in both **local Ollama mode** and the demo,
+   that is Bank Sync (`gmail_sync: false`).
+   - **Voice without Cloud Speech:** `MasterCopilotDock.tsx` (Jarvis) uses browser-native `SpeechRecognition` and `speechSynthesis`. `components/modal.js` (transaction clarification) attempts `fetchClarificationAudio` and automatically falls back to browser `speechSynthesis` when the local backend returns `503`, while sending browser `SpeechRecognition` transcripts as `text_reply`.
+   - **Agent Registry badge:** `AgentRegistryScreen.tsx` displays `Local Agent Registry · A2A v0.3.0` and "Agent cards and ledger tools run in this app." in `local-app` mode.
 6. **Legacy screens** load with a dynamic `import('./index.js')` only now, and each mounts the first time it is
    shown.
 
@@ -161,7 +171,8 @@ Requires Node 24 (Cloud Shell: `/usr/local/nvm/versions/node/v24.21.0`). From `a
 | `npm run dev` | Vite dev server on http://localhost:5173 |
 | `npm run typecheck` | `tsc -b` (strict, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`) |
 | `npm run lint` | ESLint, zero warnings allowed |
-| `npm run build` | type-check, then the production build in `dist/` |
+| `npm run build` | type-check, then the legacy cloud production build in `dist/` |
+| `npm run build:local` | type-check, then the local-laptop build (`--mode local-app`, Firebase Spark Auth default; set `VITE_LOCAL_AUTH_MODE=key` to tree-shake Firebase out for offline access-key mode) |
 | `npm run preview` | serves `dist/` on port 4173 |
 | `npm run build:recorded` | the recorded demo build (section 11) in `dist/` |
 | `npm run preview:recorded` | serves it on http://localhost:4173/personal-finance-agent/ |

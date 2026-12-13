@@ -182,6 +182,7 @@ def _process_file(file_path_or_uri: str, pdf_password: str, tracer: AgentTracer)
 
             flagged_count = 0
             learned_applied = 0
+            vector_candidates = []
             with tracer.start_span("clarification_and_reconciliation.screen_rows", {"rows": len(statement_data.transactions)}) as screen_span:
                 # Model Armor + DLP results for every narration, computed up front (DEC-063): with the
                 # Google APIs on, a few batched requests cover all rows; without them each row gets
@@ -209,7 +210,7 @@ def _process_file(file_path_or_uri: str, pdf_password: str, tracer: AgentTracer)
                         user_messages.append(f"Self-transfer detected: {tx.description} (₹{tx.amount})")
                         continue
 
-                    # 3. Clarification Agent: Check learned user rules before flagging for human review
+                    # 3. Clarification Agent: Check learned user rules before vector matching / review
                     learned = db_manager.match_learned_rule(tx.description)
                     if learned:
                         tx.category = learned["category"]
@@ -219,8 +220,21 @@ def _process_file(file_path_or_uri: str, pdf_password: str, tracer: AgentTracer)
                         learned_applied += 1
                         continue
 
-                    safe_cat = (tx.category or "").strip().lower()
+                    vector_candidates.append(tx)
 
+                # 4. Semantic Vector k-NN Categorization against verified historical transactions (DEC-079)
+                vec_stats = {"auto_categorized": 0, "suggested": 0}
+                if config.ENABLE_STATEMENT_RAG and vector_candidates:
+                    import statement_rag
+
+                    with tracer.start_span("clarification_agent.vector_categorize", {"rows": len(vector_candidates)}) as vec_span:
+                        vec_stats = statement_rag.apply_vector_categorization(
+                            db_manager.pool, vector_candidates, valid_cats=valid_cats
+                        )
+                        tracer.add_attributes(vec_span, vec_stats)
+
+                for tx in vector_candidates:
+                    safe_cat = (tx.category or "").strip().lower()
                     if tx.confidence < 85.0 or safe_cat not in valid_cats:
                         logger.warning(f"Flagged for human review: {tx.description} ({tx.category}, confidence {tx.confidence})")
                         tx.requires_human_review = True
@@ -230,12 +244,20 @@ def _process_file(file_path_or_uri: str, pdf_password: str, tracer: AgentTracer)
 
             if learned_applied > 0:
                 user_messages.append(f"Auto-categorized {learned_applied} transaction(s) using your learned rules.")
+            if vec_stats["auto_categorized"] > 0:
+                user_messages.append(
+                    f"Vector-matched {vec_stats['auto_categorized']} transaction(s) against your verified ledger history with high confidence."
+                )
+            if vec_stats["suggested"] > 0:
+                user_messages.append(
+                    f"Pre-filled category suggestions for {vec_stats['suggested']} transaction(s) via vector similarity (awaiting review)."
+                )
             if flagged_count > 0:
                 user_messages.append(f"Flagged {flagged_count} transactions requiring human review.")
 
             try:
                 with tracer.start_span("reconciliation_agent.save_batch", {"rows": len(statement_data.transactions)}):
-                    db_manager.save_transactions_batch(
+                    saved_ids = db_manager.save_transactions_batch(
                         statement_data.transactions, file_path_or_uri,
                         file_hash=file_hash, file_name=os.path.basename(file_path_or_uri),
                     )
@@ -249,7 +271,8 @@ def _process_file(file_path_or_uri: str, pdf_password: str, tracer: AgentTracer)
             tracer.export_summary()
             logger.info(f"Saved {len(statement_data.transactions)} PDF transactions in batch.")
             return {"status": "success", "messages": user_messages,
-                    "summary": _batch_counts(db_manager.last_batch_summary)}
+                    "summary": _batch_counts(db_manager.last_batch_summary),
+                    "saved_ids": saved_ids or []}
 
         
         #---------------------------------
@@ -283,21 +306,38 @@ def _process_file(file_path_or_uri: str, pdf_password: str, tracer: AgentTracer)
                 receipt_data.requires_human_review = False
                 user_messages.append(f"Categorized as {receipt_data.category} using your learned rule.")
             else:
-                safe_cat = (receipt_data.category or "").strip().lower()
+                vec_stats = {"auto_categorized": 0, "suggested": 0}
+                if config.ENABLE_STATEMENT_RAG:
+                    import statement_rag
 
+                    vec_stats = statement_rag.apply_vector_categorization(
+                        db_manager.pool, [receipt_data], valid_cats=valid_cats
+                    )
+
+                safe_cat = (receipt_data.category or "").strip().lower()
                 if receipt_data.confidence < 85.0 or safe_cat not in valid_cats:
                     logger.warning(f"Flagging receipt for human review: {receipt_data.description} (Category: {receipt_data.category})")
                     receipt_data.requires_human_review = True
-                    user_messages.append(f"Receipt flagged for review: AI unsure about '{receipt_data.category}'.")
+                    if vec_stats["suggested"]:
+                        user_messages.append(
+                            f"Receipt flagged for review: vector similarity suggested '{receipt_data.category}' ({receipt_data.confidence:.0f}%)."
+                        )
+                    else:
+                        user_messages.append(f"Receipt flagged for review: AI unsure about '{receipt_data.category}'.")
                 else:
                     receipt_data.requires_human_review = False
-                    user_messages.append(f"AI confidently categorized this as {receipt_data.category}.")
+                    if vec_stats["auto_categorized"]:
+                        user_messages.append(
+                            f"Vector-matched receipt as {receipt_data.category} ({receipt_data.confidence:.0f}% confidence) against your verified ledger history."
+                        )
+                    else:
+                        user_messages.append(f"AI confidently categorized this as {receipt_data.category}.")
 
             tx_id = db_manager.save_transaction(receipt_data, file_path_or_uri)
             user_messages.extend(_duplicate_notes(db_manager.last_batch_summary, receipt=True))
             tracer.export_summary()
             logger.info(f"Saved Image transaction ID: {tx_id}")
-            return {"status":"success","messages":user_messages}
+            return {"status": "success", "messages": user_messages, "saved_ids": [tx_id] if tx_id else []}
 
         # ROUTE C: Excel Historical Data
         elif file_extension in [".xlsx", ".xls"]:
@@ -306,11 +346,19 @@ def _process_file(file_path_or_uri: str, pdf_password: str, tracer: AgentTracer)
             result = ai_importer.import_sheet_verbatim(file_path_or_uri)
             if isinstance(result, dict) and result.get("status") == "skipped":
                 user_messages.append(result.get("message", "File was already imported."))
-            else:
-                total_cnt = result.get("total", 0) if isinstance(result, dict) else 0
-                user_messages.append(f"Successfully processed Excel spreadsheet ({total_cnt} entries recorded).")
-                user_messages.extend(_duplicate_notes(getattr(ai_importer.db_manager, "last_batch_summary", None)))
-            return {"status": "success", "messages": user_messages}
+                return {"status": "success", "messages": user_messages}
+            total_cnt = result.get("total", 0) if isinstance(result, dict) else 0
+            user_messages.append(f"Successfully processed Excel spreadsheet ({total_cnt} entries recorded).")
+            if isinstance(result, dict) and result.get("vector_matched", 0) > 0:
+                user_messages.append(
+                    f"Vector-matched {result['vector_matched']} spreadsheet transaction(s) against your verified ledger history with high confidence."
+                )
+            user_messages.extend(_duplicate_notes(getattr(ai_importer.db_manager, "last_batch_summary", None)))
+            return {
+                "status": "success",
+                "messages": user_messages,
+                "saved_ids": result.get("saved_ids", []) if isinstance(result, dict) else [],
+            }
             
         # ROUTE D: Catch-All
         else:

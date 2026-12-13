@@ -249,7 +249,7 @@ class FirebaseAuthMiddleware:
         return path.startswith(self.public_prefixes)
 
     async def __call__(self, scope, receive, send):
-        # The HTML shell is public. JSON and file downloads still need the local key.
+        # The HTML shell is public. JSON and file downloads still require sign-in.
         if config.LOCAL_RUNTIME and scope["type"] == "http" and scope["method"] == "GET":
             pages = {"/transactions", "/analytics", "/budgets", "/forecast", "/upload",
                      "/ai-cfo", "/agents", "/bank-sync"}
@@ -265,9 +265,9 @@ class FirebaseAuthMiddleware:
         try:
             if not token:
                 raise AuthError(401, "Sign in required.")
-            if config.LOCAL_RUNTIME:
-                if scope["path"].startswith(self.internal_prefix):
-                    raise AuthError(403, "Cloud scheduler routes are disabled in local mode.")
+            if config.LOCAL_RUNTIME and scope["path"].startswith(self.internal_prefix):
+                raise AuthError(403, "Cloud scheduler routes are disabled in local mode.")
+            if config.LOCAL_RUNTIME and config.LOCAL_AUTH_MODE == "key":
                 if not config.LOCAL_ACCESS_KEY or not hmac.compare_digest(
                     token.encode(), config.LOCAL_ACCESS_KEY.encode(),
                 ):

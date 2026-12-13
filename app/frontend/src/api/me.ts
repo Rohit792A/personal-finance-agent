@@ -15,6 +15,7 @@ export interface Features {
   gmail_sync: boolean;
   uploads: boolean;
   ai: boolean;
+  statement_rag: boolean;
 }
 
 export interface Me {
@@ -62,6 +63,7 @@ export function parseMe(data: unknown): Me {
       gmail_sync: features.gmail_sync === true,
       uploads: features.uploads === true,
       ai: features.ai === true,
+      statement_rag: features.statement_rag === true,
     },
     ai_limits: parseAiLimits(data.ai_limits),
     data_resets_daily: data.data_resets_daily === true,

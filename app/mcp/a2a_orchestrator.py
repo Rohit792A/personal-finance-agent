@@ -840,6 +840,7 @@ class AgenticCFOOrchestrator:
         verified_by_pattern: Dict[str, Dict[str, Any]],
         remark_clues_by_pattern: Dict[str, Dict[str, Any]],
         cached_rules: Optional[List[Dict[str, Any]]] = None,
+        vector_match: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Evaluates a single transaction using the 7-tier multi-agent data & logic hierarchy."""
         from datetime import date as dt_date
@@ -1100,6 +1101,34 @@ class AgenticCFOOrchestrator:
                 }
 
         # ------------------------------------------------------------------
+        # Tier 8b: Per-Transaction Vector k-NN Similarity (Local pgvector RAG, DEC-079)
+        # ------------------------------------------------------------------
+        if vector_match is not None and float(getattr(vector_match, "confidence", 0.0)) >= 80.0:
+            v_cat = str(vector_match.category)
+            v_type = str(vector_match.transaction_type or curr_type).upper()
+            v_trans = v_cat.lower() == "transfer" or v_type == "TRANSFER"
+            sim_pct = round(float(vector_match.top_similarity) * 100.0, 1)
+            ex_hint = ""
+            if getattr(vector_match, "examples", None):
+                top_ex = vector_match.examples[0]
+                ex_hint = f" (e.g. tx #{top_ex['transaction_id']} on {top_ex['date']})"
+            return {
+                "category": "Transfer" if v_trans else v_cat,
+                "transaction_type": "TRANSFER" if v_trans else v_type,
+                "is_self_transfer": v_trans,
+                "confidence": float(vector_match.confidence),
+                "deciding_agent": "clarification-agent",
+                "rule_tier": "VECTOR_KNN_SIMILARITY",
+                "payee_pattern": payee_pattern,
+                "teach_rule": bool(vector_match.auto_approve and payee_pattern and len(payee_pattern) >= 4),
+                "reasoning": (
+                    f"Clarification Agent matched transaction vector via pgvector k-NN "
+                    f"({sim_pct}% cosine similarity across {vector_match.support_count} verified ledger neighbor(s){ex_hint}) "
+                    f"→ {v_cat} ({v_type})."
+                ),
+            }
+
+        # ------------------------------------------------------------------
         # Tier 9: BharatPe / Local Merchant QR & Pre-Assigned Category Verification
         # ------------------------------------------------------------------
         if "bharatpe" in desc_lower or "@unitype" in desc_lower or "@ptybl" in desc_lower:
@@ -1338,6 +1367,28 @@ class AgenticCFOOrchestrator:
         by_agent_counts: Dict[str, int] = {}
         cached_rules = self.db_manager.get_learned_rules()
 
+        vector_match_by_id: Dict[int, Any] = {}
+        if config.ENABLE_STATEMENT_RAG and candidate_rows:
+            try:
+                import statement_rag
+
+                vec_matches = statement_rag.match_transactions_by_vector(
+                    self.db_manager.pool,
+                    [
+                        {
+                            "description": r["description"],
+                            "transaction_type": r["transaction_type"],
+                            "exclude_id": r["id"],
+                        }
+                        for r in candidate_rows
+                    ],
+                )
+                for r, vm in zip(candidate_rows, vec_matches, strict=True):
+                    if vm is not None:
+                        vector_match_by_id[int(r["id"])] = vm
+            except Exception as vec_err:
+                logger.debug("Master resolver vector lookup skipped (%s).", type(vec_err).__name__)
+
         for row in candidate_rows:
             ev = self._decide_category_with_evidence(
                 tx=row,
@@ -1345,6 +1396,7 @@ class AgenticCFOOrchestrator:
                 verified_by_pattern=verified_by_pattern,
                 remark_clues_by_pattern=remark_clues_by_pattern,
                 cached_rules=cached_rules,
+                vector_match=vector_match_by_id.get(int(row["id"])),
             )
             rec_cat = ev["category"]
             rec_type = ev["transaction_type"]

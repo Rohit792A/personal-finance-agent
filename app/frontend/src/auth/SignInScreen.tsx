@@ -30,7 +30,7 @@ function GoogleMark() {
   );
 }
 
-const local = import.meta.env.MODE === 'local-app';
+const local = import.meta.env.MODE === 'local-app' && import.meta.env.VITE_LOCAL_AUTH_MODE === 'key';
 
 type Pending = 'google' | 'password' | null;
 

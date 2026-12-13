@@ -364,7 +364,9 @@ export function AgentRegistryScreen() {
             <div className="flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center gap-1.5 rounded-full bg-accent-soft px-3 py-1 text-xs font-semibold text-accent-text">
                 <Bot aria-hidden="true" className="h-3.5 w-3.5" />
-                Google Cloud Agent Registry · A2A v0.3.0
+                {import.meta.env.MODE === 'local-app'
+                  ? 'Local Agent Registry · A2A v0.3.0'
+                  : 'Google Cloud Agent Registry · A2A v0.3.0'}
               </span>
               <span className="inline-flex items-center gap-1.5 rounded-full bg-success-soft px-3 py-1 text-xs font-semibold text-success">
                 <CheckCircle2 aria-hidden="true" className="h-3.5 w-3.5" />

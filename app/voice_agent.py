@@ -278,17 +278,17 @@ class VoiceAgent:
 
                 audio = speech.RecognitionAudio(content=audio_bytes)
                 if "wav" in (mime_type or "").lower():
-                    config = speech.RecognitionConfig(
+                    recognition_config = speech.RecognitionConfig(
                         encoding=speech.RecognitionConfig.AudioEncoding.LINEAR16,
                         language_code="en-US",
                     )
                 else:
-                    config = speech.RecognitionConfig(
+                    recognition_config = speech.RecognitionConfig(
                         encoding=speech.RecognitionConfig.AudioEncoding.WEBM_OPUS,
                         language_code="en-US",
                     )
 
-                response = self.stt_client.recognize(config=config, audio=audio)
+                response = self.stt_client.recognize(config=recognition_config, audio=audio)
                 transcript = " ".join(
                     [result.alternatives[0].transcript for result in response.results if result.alternatives]
                 )
@@ -298,11 +298,9 @@ class VoiceAgent:
             except Exception as e:
                 logger.warning(f"Google Cloud Speech-to-Text encountered an issue: {e}. Trying Gemini Multimodal...")
 
-        # Fallback to Gemini Multimodal Audio transcription
-        if self.model:
+        # Fallback to Gemini Multimodal Audio transcription (disabled in local Ollama mode)
+        if self.model and not config.LOCAL_RUNTIME:
             try:
-                if config.LOCAL_RUNTIME:
-                    return None
                 from vertexai.generative_models import Part
 
                 clean_mime = mime_type.split(";")[0].strip() if mime_type else "audio/webm"

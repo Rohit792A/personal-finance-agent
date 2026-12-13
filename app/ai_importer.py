@@ -61,6 +61,8 @@ class AISpreadsheetImporter:
     def __init__(self):
         try:
             if config.LOCAL_RUNTIME:
+                from ollama_model import OllamaModel
+
                 self.model = OllamaModel()
             else:
                 vertexai.init(project=PROJECT_ID, location=LOCATION)
@@ -206,21 +208,38 @@ class AISpreadsheetImporter:
         # income_cats = {"savings", "paycheck", "bonus", "interest", "other"}
 
 
-        # Initialize the Voice Agent
+        vec_stats = {"auto_categorized": 0, "suggested": 0}
+        if config.ENABLE_STATEMENT_RAG and validated_data.transactions:
+            import statement_rag
+
+            valid_cats = None
+            try:
+                with self.db_manager.pool.connect() as conn:
+                    valid_cats = {
+                        row[0]
+                        for row in conn.execute(sqlalchemy.text("SELECT LOWER(name) FROM categories")).fetchall()
+                    }
+            except Exception:
+                valid_cats = None
+            vec_stats = statement_rag.apply_vector_categorization(
+                self.db_manager.pool, validated_data.transactions, valid_cats=valid_cats
+            )
+
         # Save to PostgreSQL with cross-source reconciliation (prevents duplicating daily Gmail alerts)
+        saved_ids = []
         if config.LOCAL_RUNTIME:
             from pathlib import Path
             from database import FileAlreadyImported
 
             try:
-                self.db_manager.save_transactions_batch(
+                saved_ids = self.db_manager.save_transactions_batch(
                     validated_data.transactions, excel_file_path,
                     file_hash=file_hash, file_name=Path(excel_file_path).name,
-                )
+                ) or []
             except FileAlreadyImported:
                 return {"status": "skipped", "message": "This spreadsheet was already imported."}
         else:
-            self.db_manager.save_transactions_batch(validated_data.transactions, excel_file_path)
+            saved_ids = self.db_manager.save_transactions_batch(validated_data.transactions, excel_file_path) or []
             self._track_cloud_import(file_hash, excel_file_path, len(validated_data.transactions))
 
         self.db_manager.close()
@@ -231,6 +250,9 @@ class AISpreadsheetImporter:
             "expenses": len(expenses_found),
             "income": len(income_found),
             "notes": date_notes,
+            "saved_ids": saved_ids,
+            "vector_matched": vec_stats["auto_categorized"],
+            "vector_suggested": vec_stats["suggested"],
         }
 
     def _track_cloud_import(self, file_hash, excel_file_path, row_count):

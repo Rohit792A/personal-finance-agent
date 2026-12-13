@@ -1,8 +1,10 @@
-# Native runtime. Install requirements.txt for the legacy deployment.
+# Local Ollama + Firebase Spark Auth runtime. Install requirements.txt for the legacy GCP deployment.
 fastapi==0.141.1
 uvicorn==0.52.4
 python-multipart==0.0.32
 requests==2.34.2
+google-auth==2.57.0
+cryptography==50.0.1
 SQLAlchemy==2.0.52
 pg8000==1.31.5
 pydantic==2.13.5

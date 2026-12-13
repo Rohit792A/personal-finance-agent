@@ -245,6 +245,23 @@ class ChatRequest(BaseModel):
         default_factory=list,
         description="Previous conversation turns: [{'role': 'user', 'content': '...'}, {'role': 'model', 'content': '...'}]"
     )
+    month: Optional[str] = Field(None, description="Optional YYYY-MM period filter for local ledger & RAG grounding")
+
+
+class RagSearchRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=600, description="Semantic search query for indexed statements, ledger chunks, and individual transactions")
+    limit: int = Field(5, ge=1, le=10, description="Maximum excerpts to return")
+    max_distance: float = Field(0.68, ge=0.1, le=1.5, description="Cosine distance threshold (lower is closer)")
+    source_type: Optional[str] = Field(None, description="Optional filter: 'statement_pdf', 'ledger', or 'transaction'")
+
+
+class RagIndexLedgerRequest(BaseModel):
+    month: Optional[str] = Field(None, description="Optional YYYY-MM filter; omit or 'ALL' to index all months")
+
+
+class RagMatchCategoryRequest(BaseModel):
+    description: str = Field(..., min_length=1, max_length=500, description="Transaction narration to match against verified historical transaction vectors")
+    transaction_type: str = Field("EXPENSE", description="EXPENSE, INCOME, or TRANSFER")
 
 
 class GmailSettingsRequest(BaseModel):
@@ -312,6 +329,7 @@ def get_me(user: AuthUser = Depends(current_user)):
             "gmail_sync": not (config.IS_DEMO or config.LOCAL_RUNTIME),
             "uploads": config.AI_DAILY_LIMITS.get("upload", 1) > 0,
             "ai": True,
+            "statement_rag": config.ENABLE_STATEMENT_RAG,
         },
         "ai_limits": ai_limits,
         "data_resets_daily": config.IS_DEMO,
@@ -400,14 +418,17 @@ async def upload_document(file: UploadFile = File(...), password: str = Form("")
         if isinstance(result, dict) and result.get("messages"):
             notifications = result["messages"] + [n for n in notifications if n not in result["messages"]]
 
+        saved_ids = result.get("saved_ids", []) if isinstance(result, dict) else []
+
         if digest:
             from main import _unlock_for_reading
-            from statement_rag import index_pdf
+            from statement_rag import index_pdf, initialize
 
             def index_upload():
                 _unlock_for_reading(file_path, password)
                 database = DatabaseManager()
                 try:
+                    initialize(database.pool)
                     return index_pdf(database.pool, Path(file_path), digest)
                 finally:
                     database.close()
@@ -419,6 +440,25 @@ async def upload_document(file: UploadFile = File(...), password: str = Form("")
             except Exception as error:
                 logger.warning("Could not index uploaded statement (%s).", type(error).__name__)
                 notifications.append("Ledger import succeeded. Statement search indexing failed. Re-upload to retry indexing.")
+
+        if config.ENABLE_STATEMENT_RAG and saved_ids:
+            from statement_rag import sync_after_mutation
+
+            def sync_uploaded_vectors():
+                database = DatabaseManager()
+                try:
+                    return sync_after_mutation(database.pool, transaction_ids=saved_ids)
+                finally:
+                    database.close()
+
+            try:
+                sync_res = await asyncio.to_thread(sync_uploaded_vectors)
+                if sync_res.get("transactions_indexed", 0) > 0:
+                    notifications.append(
+                        f"Synced {sync_res['transactions_indexed']} transaction vector(s) to the RAG index."
+                    )
+            except Exception as error:
+                logger.debug("Uploaded transaction vector sync skipped (%s).", type(error).__name__)
 
         return {
             "status": "success",
@@ -764,11 +804,15 @@ def create_transaction(payload: TransactionCreate):
                 "sig": row_sig
             }).fetchone()[0]
 
-            return {
-                "status": "success",
-                "message": f"Transaction #{new_id} recorded successfully",
-                "id": new_id
-            }
+        if config.ENABLE_STATEMENT_RAG:
+            from statement_rag import sync_after_mutation
+            sync_after_mutation(db.pool, transaction_ids=[new_id], months=[str(payload.date)[:7]])
+
+        return {
+            "status": "success",
+            "message": f"Transaction #{new_id} recorded successfully",
+            "id": new_id
+        }
     finally:
         db.close()
 
@@ -951,6 +995,10 @@ async def resolve_transaction_category(
                     details={"tx_id": tx_id, "payee_pattern": pattern, "category": resolved_category},
                 )
 
+        if config.ENABLE_STATEMENT_RAG:
+            from statement_rag import sync_after_mutation
+            sync_after_mutation(db.pool, transaction_ids=[tx_id])
+
         return {
             "status": "success",
             "transcribed_text": user_input,
@@ -1043,6 +1091,10 @@ def update_transaction(transaction_id: int, payload: TransactionUpdate):
             except Exception as rule_err:
                 logger.warning(f"Could not save learned rule for edited tx #{transaction_id}: {rule_err}")
 
+        if config.ENABLE_STATEMENT_RAG:
+            from statement_rag import sync_after_mutation
+            sync_after_mutation(db.pool, transaction_ids=[transaction_id])
+
         return {
             "status": "success",
             "learned_rule": learned_rule,
@@ -1061,11 +1113,20 @@ def delete_transaction(transaction_id: int):
     """Delete a transaction and any linked asset entries."""
     db = DatabaseManager()
     try:
+        deleted_month = None
         with db.pool.begin() as conn:
+            month_row = conn.execute(
+                sqlalchemy.text("SELECT to_char(transaction_date, 'YYYY-MM') FROM transactions WHERE id = :id"),
+                {"id": transaction_id},
+            ).fetchone()
+            deleted_month = month_row[0] if month_row else None
             conn.execute(sqlalchemy.text("DELETE FROM assets WHERE transaction_id = :id"), {"id": transaction_id})
             res = conn.execute(sqlalchemy.text("DELETE FROM transactions WHERE id = :id"), {"id": transaction_id})
             if res.rowcount == 0:
                 raise HTTPException(status_code=404, detail=f"Transaction #{transaction_id} not found")
+        if config.ENABLE_STATEMENT_RAG and deleted_month:
+            from statement_rag import sync_after_mutation
+            sync_after_mutation(db.pool, months=[deleted_month])
         return {
             "status": "success",
             "message": f"Transaction #{transaction_id} deleted successfully"
@@ -1848,11 +1909,136 @@ def chat_with_advisor(request: ChatRequest):
     """
     try:
         advisor = _financial_advisor()
-        reply = advisor.chat(request.message, request.history)
+        reply = advisor.chat(request.message, request.history, month=request.month)
         return {"reply": reply}
     except Exception as e:
         logger.error(f"Error in chat_with_advisor: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Advisor chat error: {str(e)}")
+
+
+# ============================================================================
+# PRIVATE PGVECTOR STATEMENT & LEDGER RAG ENDPOINTS (LOCAL OLLAMA MODE)
+# ============================================================================
+
+@app.get("/rag/status")
+def get_rag_status():
+    """Returns Statement & Ledger RAG readiness (`pgvector`, indexed PDFs, ledger months, chunks)."""
+    import statement_rag
+
+    if not config.ENABLE_STATEMENT_RAG:
+        return statement_rag.get_status(None)
+    db = DatabaseManager()
+    try:
+        return statement_rag.get_status(db.pool)
+    finally:
+        db.close()
+
+
+@app.post("/rag/search", dependencies=[Depends(ai_quota("chat"))])
+def search_rag_statements(request: RagSearchRequest):
+    """Direct semantic search across DLP-redacted statement PDFs and indexed ledger chunks."""
+    import statement_rag
+    from ollama_model import OllamaError
+    from security.dlp import FinancialDLPPipeline
+
+    if not config.ENABLE_STATEMENT_RAG:
+        raise HTTPException(
+            status_code=400,
+            detail="Statement RAG is disabled. Run locally with APP_RUNTIME=local and ENABLE_STATEMENT_RAG=1.",
+        )
+
+    screen = ModelArmor.inspect_prompt(request.query)
+    if not screen.is_safe:
+        raise HTTPException(status_code=400, detail="Search query was blocked by the prompt security screen.")
+
+    redacted_query, _ = FinancialDLPPipeline().redact(request.query)
+    source_filter = (
+        request.source_type
+        if request.source_type in ("statement_pdf", "ledger", "transaction")
+        else None
+    )
+    db = DatabaseManager()
+    try:
+        excerpts = statement_rag.retrieve(
+            db.pool,
+            redacted_query,
+            limit=request.limit,
+            max_distance=request.max_distance,
+            source_type=source_filter,
+        )
+        return {
+            "enabled": True,
+            "model": config.OLLAMA_EMBED_MODEL,
+            "count": len(excerpts),
+            "results": [ex.to_dict(f"S{idx}") for idx, ex in enumerate(excerpts, 1)],
+        }
+    except OllamaError as err:
+        raise HTTPException(status_code=503, detail=str(err))
+    except Exception as err:
+        logger.warning("RAG search failed (%s): %s", type(err).__name__, err)
+        raise HTTPException(status_code=503, detail=f"Statement search unavailable: {err}")
+    finally:
+        db.close()
+
+
+@app.post("/rag/index-ledger")
+async def index_ledger_for_rag(request: RagIndexLedgerRequest = RagIndexLedgerRequest()):
+    """Indexes existing Supabase transactions (by month) into private pgvector Statement RAG."""
+    import statement_rag
+    from ollama_model import OllamaError
+
+    if not config.ENABLE_STATEMENT_RAG:
+        raise HTTPException(
+            status_code=400,
+            detail="Statement RAG is disabled. Run locally with APP_RUNTIME=local and ENABLE_STATEMENT_RAG=1.",
+        )
+
+    def _run_index():
+        db = DatabaseManager()
+        try:
+            return statement_rag.index_ledger(db.pool, month=request.month)
+        finally:
+            db.close()
+
+    try:
+        summary = await asyncio.to_thread(_run_index)
+        return {"status": "success", **summary}
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err))
+    except OllamaError as err:
+        raise HTTPException(status_code=503, detail=str(err))
+    except Exception as err:
+        logger.warning("Ledger RAG indexing failed (%s): %s", type(err).__name__, err)
+        raise HTTPException(status_code=503, detail=f"Could not index ledger for RAG: {err}")
+
+
+@app.post("/rag/match-category")
+def match_category_via_rag_vectors(request: RagMatchCategoryRequest):
+    """Previews semantic k-NN categorization for a transaction description against verified ledger vectors."""
+    import statement_rag
+
+    if not config.ENABLE_STATEMENT_RAG:
+        raise HTTPException(
+            status_code=400,
+            detail="Statement RAG is disabled. Run locally with APP_RUNTIME=local and ENABLE_STATEMENT_RAG=1.",
+        )
+
+    screen = ModelArmor.inspect_prompt(request.description)
+    if not screen.is_safe:
+        raise HTTPException(status_code=400, detail="Transaction description was blocked by the prompt security screen.")
+
+    db = DatabaseManager()
+    try:
+        matches = statement_rag.match_transactions_by_vector(
+            db.pool,
+            [{"description": request.description, "transaction_type": request.transaction_type}],
+        )
+        match = matches[0] if matches else None
+        if match is None:
+            return {"matched": False, "model": config.OLLAMA_EMBED_MODEL, "match": None}
+        return {"matched": True, "model": config.OLLAMA_EMBED_MODEL, "match": match.to_dict()}
+    finally:
+        db.close()
 
 
 # ============================================================================
@@ -2265,6 +2451,20 @@ def apply_master_category_resolutions(payload: MasterApplyRequest):
     )
     if result.get("status") == "FAILED":
         raise HTTPException(status_code=403, detail=result.get("error", "Failed to apply master resolutions"))
+    if config.ENABLE_STATEMENT_RAG and payload.updates:
+        from statement_rag import sync_after_mutation
+
+        applied_ids = [
+            int(u.get("transaction_id") or u.get("id"))
+            for u in payload.updates
+            if isinstance(u, dict) and (u.get("transaction_id") or u.get("id"))
+        ]
+        if applied_ids:
+            db = DatabaseManager()
+            try:
+                sync_after_mutation(db.pool, transaction_ids=applied_ids)
+            finally:
+                db.close()
     return result
 
 
@@ -2404,8 +2604,14 @@ def verify_required_secrets():
     Raises secret_store.SecretNotFoundError with setup instructions if it is missing.
     """
     if config.LOCAL_RUNTIME:
-        if len(config.LOCAL_ACCESS_KEY) < 24:
-            raise RuntimeError("Set LOCAL_ACCESS_KEY to a random key of at least 24 characters.")
+        if config.LOCAL_AUTH_MODE == "key":
+            if len(config.LOCAL_ACCESS_KEY) < 24:
+                raise RuntimeError("Set LOCAL_ACCESS_KEY to a random key of at least 24 characters.")
+        else:
+            if not config.FIREBASE_PROJECT_ID:
+                raise RuntimeError("Set FIREBASE_PROJECT_ID for Firebase sign-in in local mode.")
+            if not config.AUTH_ALLOWED_USERS.strip():
+                raise RuntimeError("Set AUTH_ALLOWED_USERS for Firebase sign-in in local mode.")
         if not config.DATABASE_URL:
             config.get_db_password()
         if config.ENABLE_STATEMENT_RAG:
@@ -2414,9 +2620,20 @@ def verify_required_secrets():
             database = DatabaseManager()
             try:
                 initialize(database.pool)
+            except Exception as rag_err:
+                logger.warning(
+                    "Statement RAG could not initialize on startup (%s). "
+                    "App will run without vector search until pgvector is enabled in Supabase.",
+                    rag_err,
+                )
             finally:
                 database.close()
-        logger.info("Local runtime enabled (Ollama). Statement search enabled: %s.", config.ENABLE_STATEMENT_RAG)
+        logger.info(
+            "Local runtime enabled (Ollama=%s, auth=%s). Statement search enabled: %s.",
+            config.OLLAMA_MODEL,
+            config.LOCAL_AUTH_MODE,
+            config.ENABLE_STATEMENT_RAG,
+        )
         return
     config.get_db_password()
     logger.info("Required secrets are available (database password loaded from env/Secret Manager).")

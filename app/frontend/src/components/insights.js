@@ -5,7 +5,13 @@
  * chosen by the backend's advisor; Gemini 3.5 by default).
  */
 
-import { getAiInsights, sendAdvisorChatMessage } from '../api/index.ts';
+import {
+  getAiInsights,
+  getRagStatus,
+  indexRagLedger,
+  searchRagStatements,
+  sendAdvisorChatMessage,
+} from '../api/index.ts';
 import { recordedChatQuestions } from '../recorded/manifest.ts';
 import { RECORDED_DEMO } from '../recorded/mode.ts';
 import { escapeHtml } from '../utils/dom.js';
@@ -129,7 +135,7 @@ export function initInsightsComponent(container) {
               <span>💬</span> Multi-Turn Advisor Chat
             </span>
             <span class="px-2 py-0.5 text-[10px] font-semibold bg-violet-500/15 text-violet-300 rounded-full border border-violet-500/30">
-              Stateless Vertex AI
+              ${import.meta.env.MODE === 'local-app' ? 'Local Ollama + RAG' : 'Stateless Vertex AI'}
             </span>
           </div>
           <button
@@ -186,6 +192,67 @@ export function initInsightsComponent(container) {
             </svg>
           </button>
         </form>
+      </div>
+
+      <!-- Private Statement & Ledger RAG Panel (local Ollama + pgvector mode) -->
+      <div id="rag-panel" class="${RECORDED_DEMO ? 'hidden' : ''} mt-5 pt-4 border-t border-slate-800 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2 flex-wrap">
+            <span class="text-sm font-semibold text-white">Statement &amp; Ledger RAG</span>
+            <span
+              id="rag-status-badge"
+              class="px-2 py-0.5 text-[10px] font-semibold rounded-full bg-slate-800 text-slate-300 border border-slate-700"
+            >
+              Checking index…
+            </span>
+          </div>
+          <div class="flex items-center gap-2">
+            <button
+              id="rag-index-ledger-btn"
+              type="button"
+              class="hidden px-3 py-1.5 rounded-lg text-[11px] font-semibold bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/40 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              Index Existing Ledger
+            </button>
+            <button
+              id="rag-refresh-btn"
+              type="button"
+              class="px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors cursor-pointer"
+            >
+              Refresh
+            </button>
+          </div>
+        </div>
+        <p id="rag-status-hint" class="text-[11px] text-slate-400">
+          Semantic search over DLP-redacted bank statements and indexed ledger months (local Ollama embeddings + Supabase pgvector).
+        </p>
+        <form id="rag-search-form" class="hidden flex flex-wrap sm:flex-nowrap items-center gap-2">
+          <input
+            id="rag-search-input"
+            type="text"
+            placeholder="Search statement &amp; ledger wording (e.g. 'Swiggy', 'rent', 'insurance')..."
+            class="flex-1 min-w-[200px] bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-violet-500"
+            autocomplete="off"
+          />
+          <select
+            id="rag-source-filter"
+            aria-label="Filter RAG source"
+            class="bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 text-xs text-slate-200 focus:outline-none focus:border-violet-500"
+          >
+            <option value="">All sources</option>
+            <option value="transaction">Individual Transactions</option>
+            <option value="statement_pdf">Statement PDFs</option>
+            <option value="ledger">Monthly Ledger Chunks</option>
+          </select>
+          <button
+            id="rag-search-btn"
+            type="submit"
+            class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold border border-slate-700 transition-colors cursor-pointer disabled:opacity-50"
+          >
+            Search RAG
+          </button>
+        </form>
+        <div id="rag-search-results" class="hidden space-y-2 max-h-[260px] overflow-y-auto pr-1 text-xs"></div>
       </div>
     </div>
   `;
@@ -387,5 +454,120 @@ export function initInsightsComponent(container) {
     chatClearBtn.classList.add('hidden');
     toast.show('Conversation history cleared.', 'info', 2000);
   });
+
+  // Statement & Ledger RAG controls (skipped in recorded demo mode)
+  if (!RECORDED_DEMO) {
+    const ragBadge = container.querySelector('#rag-status-badge');
+    const ragHint = container.querySelector('#rag-status-hint');
+    const ragIndexBtn = container.querySelector('#rag-index-ledger-btn');
+    const ragRefreshBtn = container.querySelector('#rag-refresh-btn');
+    const ragSearchForm = container.querySelector('#rag-search-form');
+    const ragSearchInput = container.querySelector('#rag-search-input');
+    const ragSourceFilter = container.querySelector('#rag-source-filter');
+    const ragSearchBtn = container.querySelector('#rag-search-btn');
+    const ragResultsEl = container.querySelector('#rag-search-results');
+
+    async function loadRagStatus() {
+      if (!ragBadge || !ragHint) return;
+      try {
+        const status = await getRagStatus();
+        if (!status.enabled) {
+          ragBadge.textContent = 'Inactive (local mode only)';
+          ragBadge.className = 'px-2 py-0.5 text-[10px] font-semibold rounded-full bg-slate-800 text-slate-400 border border-slate-700';
+          ragHint.textContent = status.hint || 'Start locally with scripts/run_local.py to enable private Ollama + pgvector RAG.';
+          ragIndexBtn?.classList.add('hidden');
+          ragSearchForm?.classList.add('hidden');
+          return;
+        }
+        if (!status.pgvector_installed) {
+          ragBadge.textContent = 'pgvector not enabled';
+          ragBadge.className = 'px-2 py-0.5 text-[10px] font-semibold rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/40';
+          ragHint.textContent = status.hint || 'Enable the vector extension in Supabase SQL Editor, then click Refresh.';
+          ragIndexBtn?.classList.add('hidden');
+          ragSearchForm?.classList.add('hidden');
+          return;
+        }
+        const txVecCount = status.transaction_vectors || 0;
+        const verifiedVecCount = status.verified_transaction_vectors || 0;
+        ragBadge.textContent = `Active · ${txVecCount} tx vectors (${verifiedVecCount} verified) · ${status.statement_pdfs} PDFs · ${status.ledger_months} mo · ${status.embed_model}`;
+        ragBadge.className = 'px-2 py-0.5 text-[10px] font-semibold rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/40';
+        ragHint.textContent = (status.total_chunks > 0 || txVecCount > 0)
+          ? 'Incoming uploads vector-match against your verified transactions for higher-confidence categorization, and AI CFO chat cites up to 5 closest excerpts ([S1]–[S5]) alongside verified MCP SQL totals.'
+          : (status.hint || 'Index is ready. Upload a PDF statement or click "Index Existing Ledger" to embed all Supabase transactions for vector categorization and Q&A.');
+        ragIndexBtn?.classList.remove('hidden');
+        ragSearchForm?.classList.remove('hidden');
+      } catch (err) {
+        ragBadge.textContent = 'RAG status unavailable';
+        ragHint.textContent = err?.message || 'Could not check Statement RAG status.';
+      }
+    }
+
+    ragRefreshBtn?.addEventListener('click', () => {
+      void loadRagStatus();
+    });
+
+    ragIndexBtn?.addEventListener('click', async () => {
+      if (!ragIndexBtn) return;
+      const original = ragIndexBtn.textContent;
+      ragIndexBtn.disabled = true;
+      ragIndexBtn.textContent = 'Indexing ledger…';
+      try {
+        const res = await indexRagLedger();
+        toast.show(
+          `Indexed ${res.transactions_indexed} tx vector(s) (${res.verified_transactions} verified, ${res.transactions_unchanged} unchanged) and ${res.months_indexed} ledger month(s).`,
+          'success',
+          5000,
+        );
+        await loadRagStatus();
+      } catch (err) {
+        toast.show(err?.message || 'Ledger RAG indexing failed.', 'error', 6000);
+      } finally {
+        ragIndexBtn.disabled = false;
+        ragIndexBtn.textContent = original;
+      }
+    });
+
+    ragSearchForm?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const query = (ragSearchInput?.value || '').trim();
+      if (!query || !ragSearchBtn || !ragResultsEl) return;
+      ragSearchBtn.disabled = true;
+      ragSearchBtn.textContent = 'Searching…';
+      try {
+        const source = ragSourceFilter?.value || undefined;
+        const res = await searchRagStatements(query, 5, source);
+        ragResultsEl.classList.remove('hidden');
+        if (!res.results.length) {
+          ragResultsEl.innerHTML = `
+            <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 text-slate-400">
+              No statement or ledger excerpts matched "${escapeHtml(query)}" within cosine distance 0.68.
+            </div>
+          `;
+        } else {
+          ragResultsEl.innerHTML = res.results
+            .map((item) => {
+              const simPct = typeof item.similarity === 'number' ? `${Math.round(item.similarity * 100)}% match` : '';
+              return `
+                <div class="p-3 rounded-xl bg-slate-950/70 border border-slate-800 space-y-1">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="font-semibold text-violet-300">[${escapeHtml(item.reference)}] ${escapeHtml(item.label)}</span>
+                    <span class="text-[10px] text-slate-400">${escapeHtml(simPct)}</span>
+                  </div>
+                  <p class="text-slate-300 whitespace-pre-wrap leading-relaxed">${escapeHtml(item.content)}</p>
+                </div>
+              `;
+            })
+            .join('');
+        }
+      } catch (err) {
+        toast.show(err?.message || 'Statement RAG search failed.', 'error', 5000);
+      } finally {
+        ragSearchBtn.disabled = false;
+        ragSearchBtn.textContent = 'Search RAG';
+      }
+    });
+
+    void loadRagStatus();
+  }
 }
 

@@ -37,6 +37,8 @@ class ReceiptExtractor:
         self.date_notes = []
         try:
             if config.LOCAL_RUNTIME:
+                from ollama_model import OllamaModel
+
                 self.model = OllamaModel()
             else:
                 vertexai.init(project=PROJECT_ID, location=LOCATION)

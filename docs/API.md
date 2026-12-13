@@ -1,6 +1,6 @@
 # API reference
 
-The backend is one FastAPI application: the `app` object in [`app/api.py`](../app/api.py). The SPA in `app/frontend` is its only intended client, and both Cloud Run services (`finance-backend` for the personal environment, `finance-backend-demo` for the demo) run the same code.
+The backend is one FastAPI application: the `app` object in [`app/api.py`](../app/api.py). The SPA in `app/frontend` is its primary client. It runs primarily on your **local laptop** (`scripts/run_local.py`, `APP_RUNTIME=local`: Ollama + Firebase Spark Auth + Supabase Postgres + Statement RAG) and also preserves the legacy dual Cloud Run deployment (`APP_RUNTIME=legacy`).
 
 This page describes every route, how to authenticate, and the conventions the routes share. The code is the source of truth. For a live, machine-readable schema, run the backend locally with `ENABLE_API_DOCS=1` and open `/docs` (Swagger UI), `/redoc` or `/openapi.json`. Those pages stay off in deployed environments because they list every route.
 
@@ -31,36 +31,41 @@ This page describes every route, how to authenticate, and the conventions the ro
 
 | Where | URL | Started by |
 | --- | --- | --- |
-| Local, personal environment | `http://127.0.0.1:8080` | `./start_services.sh` |
-| Local, demo environment | `http://127.0.0.1:8081` | `./start_services.sh demo` |
-| Cloud Run | The service URL of `finance-backend` or `finance-backend-demo` | `scripts/deploy_backend.sh` |
+| **Local laptop (primary, Ollama + RAG)** | `http://localhost:8080` (binds `127.0.0.1:8080`) | `python scripts/run_local.py` (`APP_RUNTIME=local`) |
+| Legacy local dev, personal environment | `http://127.0.0.1:8080` | `./start_services.sh` |
+| Legacy local dev, demo environment | `http://127.0.0.1:8081` | `./start_services.sh demo` |
+| Legacy Cloud Run | The service URL of `finance-backend` or `finance-backend-demo` | `scripts/deploy_backend.sh` |
 
-The SPA reads its backend URL from `VITE_API_BASE_URL` (see `app/frontend/.env.example`).
+In `npm run build:local` (`--mode local-app`), the SPA sends requests same-origin (`baseUrl: ''`) to `http://localhost:8080`. In legacy dev mode, it reads `VITE_API_BASE_URL` (see `app/frontend/.env.example`).
 
 ---
 
 ## Authentication
 
-Every request needs `Authorization: Bearer <Firebase ID token>`, except:
+Every request needs `Authorization: Bearer <token>`, except:
 
 | Path | Why it's public |
 | --- | --- |
-| `GET /health` | Liveness probe for Cloud Run |
-| `GET /` | Serves the built SPA when present (local only), otherwise the `/health` response |
+| `GET /health` | Liveness probe |
+| `GET /` (and SPA page navigations in local mode) | Serves the built SPA (`app/frontend/dist/index.html`) when present; in `APP_RUNTIME=local`, browser `GET` requests accepting `text/html` on `/transactions`, `/analytics`, `/budgets`, `/forecast`, `/upload`, `/ai-cfo`, `/agents`, and `/bank-sync` rewrite to `/` so deep links work without bypassing API auth |
 | `/assets/*` | Static files of a locally built SPA |
 | `/docs`, `/redoc`, `/openapi.json` | Only when `ENABLE_API_DOCS=1` |
 
 Browser preflight requests (`OPTIONS`) are answered by CORS without a token. The check is done by `FirebaseAuthMiddleware` in [`app/auth.py`](../app/auth.py), so a new route is protected by default.
 
-**What is checked**
+**Default sign-in (`Firebase Spark Auth` — used in both `APP_RUNTIME=local` (`LOCAL_AUTH_MODE=firebase`) and `APP_RUNTIME=legacy`)**
 
-1. The token is an RS256 JWT signed by one of Google's published Firebase certificates (cached according to their `Cache-Control` max-age, at most 6 hours).
-2. Audience and issuer match the Firebase project (`FIREBASE_PROJECT_ID`, which defaults to `PROJECT_ID`). Expiry is enforced with 30 seconds of clock skew.
-3. The account is on this backend's allowlist, `AUTH_ALLOWED_USERS`: a comma-separated list of `email` or `email:provider` entries. The email must be verified. When a provider is given (`google.com` or `password`), the sign-in must have used it.
+1. The token is an RS256 Firebase ID token verified locally (`google-auth`) against Google's published Firebase x509 certificates (cached per `Cache-Control` max-age, at most 6 hours). No Firebase Admin SDK or paid GCP API is called.
+2. Audience and issuer match `FIREBASE_PROJECT_ID`. Expiry is enforced with 30 seconds of clock skew.
+3. The account is on `AUTH_ALLOWED_USERS`: a comma-separated list of `email` or `email:provider` entries (`google.com` or `password`). The email must be verified.
 
-A verified token is cached for up to 5 minutes, keyed by its SHA-256 hash, so a page load that fires a dozen requests verifies it once.
+A verified token is cached for up to 5 minutes, keyed by its SHA-256 hash.
 
-**`/internal/*` routes** don't accept Firebase tokens. They need a Google-signed OIDC token whose audience is `INTERNAL_AUDIENCE` (the service URL) and whose email is `SCHEDULER_SA_EMAIL` (Cloud Scheduler's service account). When `INTERNAL_AUDIENCE` is empty, every internal call is refused.
+**Optional offline sign-in (`APP_RUNTIME=local` + `LOCAL_AUTH_MODE=key`)**
+
+When `LOCAL_AUTH_MODE=key` is set (and the frontend is built with `VITE_LOCAL_AUTH_MODE=key`), the middleware validates `Authorization: Bearer <LOCAL_ACCESS_KEY>` using constant-time `hmac.compare_digest` against the key in `.env` or `data/local-access.key` and returns `AuthUser(uid="local-owner", email="", provider="local")`.
+
+**`/internal/*` routes** always return `403` (`Cloud scheduler routes are disabled in local mode.`) when `APP_RUNTIME=local`. In legacy cloud mode, they require a Google-signed Cloud Scheduler OIDC token matching `INTERNAL_AUDIENCE` and `SCHEDULER_SA_EMAIL`.
 
 **Failures**
 
@@ -111,7 +116,7 @@ Gmail routes return `403` (`Gmail sync is turned off in the demo.`) in the demo.
 | --- | --- | --- |
 | `GET` | `/health` | Public. Returns `{status: "healthy", message, timestamp}`. |
 | `GET` | `/` | Public. The built SPA's `index.html` when `app/frontend/dist` exists (local only), otherwise the `/health` response. |
-| `GET` | `/me` | The signed-in account and what this backend allows. Returns `{email, uid, provider, environment, features: {gmail_sync, uploads, ai}, ai_limits, data_resets_daily}`. `ai_limits` maps each limited feature to `{limit, used, remaining}` and is `null` without limits. The SPA calls this right after sign-in. |
+| `GET` | `/me` | The signed-in account and what this backend allows. Returns `{email, uid, provider, environment, features: {gmail_sync, uploads, ai, statement_rag}, ai_limits, data_resets_daily}`. `ai_limits` maps each limited feature to `{limit, used, remaining}` and is `null` without limits. The SPA calls this right after sign-in. |
 
 ### Document import
 
@@ -119,9 +124,9 @@ Gmail routes return `403` (`Gmail sync is turned off in the demo.`) in the demo.
 | --- | --- | --- |
 | `POST` | `/upload` | Imports one document into the ledger. Multipart fields: `file` (required) and `password` (optional, opens a password-protected PDF; it's used in memory and never stored or logged). |
 
-- **Accepted files**: `.pdf` (bank statements), `.jpg`, `.jpeg`, `.png` (receipts), `.xlsx`, `.xls` (spreadsheets). Maximum 25 MB.
-- **Pipeline**: the file is saved under a random folder with a sanitised name, then `process_file` in [`app/main.py`](../app/main.py) routes it by type to the matching Gemini extractor. Rows are reconciled against the ledger, so a re-uploaded statement adds no duplicates. The folder is deleted afterwards in every case.
-- **Response**: `{status, message, new_transactions, total_transactions, notifications}`. `notifications` is a list of human-readable messages, including duplicate and page-coverage notes.
+- **Accepted files**: `.pdf` (bank statements), `.jpg`, `.jpeg`, `.png` (receipts; requires `LOCAL_OCR_COMMAND` Tesseract in local mode), `.xlsx`, `.xls` (spreadsheets). Maximum 25 MB.
+- **Pipeline**: the file is saved under a random folder with a sanitized name, then `process_file` in [`app/main.py`](../app/main.py) routes it by type to the matching local Ollama extractor (`APP_RUNTIME=local`, marking rows `confidence=0`, `requires_human_review=True`) or legacy Gemini extractor. Rows are reconciled against the ledger, so a re-uploaded statement adds no duplicates. When `ENABLE_STATEMENT_RAG=1` and the file is a `.pdf`, FastAPI also invokes `statement_rag.index_pdf()` after import to DLP-redact, chunk, embed locally (`all-minilm`), and store excerpts in `pfa_private.statement_chunks` (re-uploading retries indexing without duplicating transactions). The temp folder is deleted afterwards in every case.
+- **Response**: `{status, message, new_transactions, total_transactions, notifications}`. `notifications` includes duplicate counts, page-coverage notes, and (when RAG indexing runs) `"Indexed N statement excerpts for AI CFO search."`.
 - **Errors**: `400` for an unsupported type, or a PDF that needs a password (or got a wrong one). `413` for files over 25 MB, `429` when the demo limit is reached, `500` when extraction fails.
 
 ### Transactions
@@ -154,8 +159,8 @@ Rows the extractors weren't sure about (confidence below 85, or an unknown categ
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/transactions/{tx_id}/clarification` | The question to ask about a flagged row: `{id, description, amount, category, requires_human_review, confidence, question_text}`. `404` if the row doesn't exist. |
-| `GET` | `/transactions/{tx_id}/clarification-audio` | The question as speech (`audio/mpeg`). Optional query parameters `description`, `amount` and `category` override the stored values. Counts against `voice`. `404` for an unknown row, `503` when speech synthesis is unavailable. |
-| `POST` | `/transactions/{tx_id}/resolve` | Resolves the row from the user's answer. Multipart fields: `text_reply` or `audio_file` (one is required). Returns `{status, transcribed_text, resolved_category, learned_rule, message}`. Counts against `voice`. `400` when neither field is sent. |
+| `GET` | `/transactions/{tx_id}/clarification-audio` | The question as speech (`audio/mpeg`) in legacy cloud mode. Always returns `503` in `APP_RUNTIME=local` (Cloud TTS disabled), causing the frontend modal to speak automatically via browser `window.speechSynthesis`. |
+| `POST` | `/transactions/{tx_id}/resolve` | Resolves the row from the user's answer. Multipart fields: `text_reply` or `audio_file` (one is required; in `APP_RUNTIME=local`, use `text_reply`—including browser `SpeechRecognition` transcripts—because server-side audio transcription is disabled). Resolves via `learned_rules` → regex → local Ollama (or legacy Flash-Lite). Returns `{status, transcribed_text, resolved_category, learned_rule, message}`. |
 
 ### Analytics, budgets and forecast
 
@@ -172,13 +177,20 @@ Rows the extractors weren't sure about (confidence below 85, or an unknown categ
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/insights` | An AI-written report on the ledger: `{insights}`. Counts against `insights`. |
-| `POST` | `/insights/chat` | One turn of the AI CFO chat. Body: [`ChatRequest`](#request-bodies). Returns `{reply}`. The endpoint is stateless: the client sends the earlier turns in `history`. Counts against `chat`. |
+| `POST` | `/insights/chat` | One turn of the AI CFO chat. Body: [`ChatRequest`](#request-bodies) (`message`, `history`, optional `month`). Returns `{reply}`. The endpoint is stateless: the client sends the earlier turns in `history`. Counts against `chat`. |
+| `GET` | `/rag/status` | Private Statement & Transaction RAG status (`enabled`, `pgvector_installed`, `table_ready`, `embed_model`, `total_chunks`, `statement_pdfs`, `ledger_months`, `transaction_vectors`, `verified_transaction_vectors`, `documents`, optional `hint`). |
+| `POST` | `/rag/search` | Direct semantic search over DLP-redacted statement PDFs, monthly ledger chunks, and per-transaction vectors (`APP_RUNTIME=local` + `ENABLE_STATEMENT_RAG=1`). Body: `{query, limit?, max_distance?, source_type?}` (`source_type`: `'transaction'`, `'statement_pdf'`, or `'ledger'`). Blocks prompt injection via Model Armor, DLP-redacts query, and returns `{enabled, model, count, results}` with `[S1]`–`[Sn]` citations and similarity scores. |
+| `POST` | `/rag/index-ledger` | Indexes all existing Supabase transactions into **both** `pfa_private.transaction_embeddings` (per-transaction 384-d vectors, with `verified = TRUE` exemplars) and `pfa_private.statement_chunks` (`Ledger (YYYY-MM)`, `page = 0`) (`APP_RUNTIME=local` + `ENABLE_STATEMENT_RAG=1`). Body: `{month?}` (optional `YYYY-MM`). Unchanged rows and months are skipped with 0 Ollama calls. |
+| `POST` | `/rag/match-category` | Previews semantic k-NN categorization for a transaction description (`{description, transaction_type?}`) against verified historical transaction vectors in `pfa_private.transaction_embeddings`. Returns `{matched, model, match}` with calibrated confidence, `auto_approve`, vote share, and matched historical examples. |
 
-Before a chat message reaches Gemini, it's screened for prompt injection (a local regex screen, then the Model Armor API when `MODEL_ARMOR_TEMPLATE` is set) and personal data is masked (local regex, plus Sensitive Data Protection when `SDP_ENABLED=1`). The advisor picks a model tier for the question (`MODEL_LITE`, `MODEL_NAME` or `MODEL_PRO`). A message that fails the injection screen still gets `200`, with a security-policy notice as the reply instead of a model answer. Unexpected failures return `500`.
+Before a chat message reaches the model, it is screened for prompt injection (local Model Armor regex, plus the Model Armor API in legacy cloud mode when `MODEL_ARMOR_TEMPLATE` is set) and personal data is masked (local DLP regex, plus SDP in legacy cloud mode when `SDP_ENABLED=1`).
 
-### Gmail bank sync (personal only)
+- **In `APP_RUNTIME=local` (primary):** `FinancialAdvisor._local_chat()` fetches verified ledger metrics via MCP (scoping to any `YYYY-MM` found in the question or passed by Jarvis), retrieves up to 5 closest redacted excerpts (`distance <= 0.68`) merged across **both** per-transaction vectors and statement/ledger chunks when `ENABLE_STATEMENT_RAG=1`, sends the last 2 redacted turns to local **Ollama** (`OLLAMA_MODEL`), restores PII tokens, and appends a `**Retrieved ledger & statement evidence**` citation list (`[S1]`–`[S5]`). If Ollama is unreachable, it returns a clear availability message (`200`).
+- **In `APP_RUNTIME=legacy`:** The advisor picks a Gemini tier (`MODEL_LITE`, `MODEL_NAME`, or `MODEL_PRO`). A message that fails the injection screen returns `200` with a security-policy notice (or `500` on unexpected errors).
 
-All of these return `403` in the demo.
+### Gmail bank sync (legacy cloud personal mode only)
+
+All of these return `403` in both `APP_RUNTIME=local` (`Gmail sync is disabled in local mode.`) and the demo (`Gmail sync is turned off in the demo.`).
 
 | Method | Path | Description |
 | --- | --- | --- |
@@ -198,9 +210,9 @@ The agent routes expose the multi-agent layer in [`app/mcp/`](../app/mcp): an or
 | `GET` | `/.well-known/agent.json` | The orchestrator's agent card. |
 | `GET` | `/a2a/agents/{agent_id}/.well-known/agent.json` | The card of a registered agent. `404` for an unknown agent. |
 | `GET` | `/a2a/agents` | The specialist agents and their cards: `{agents}`. |
-| `GET` | `/a2a/registry` | Every registered card: `{registry_status, gcp_project_id, gcp_agent_registry_api, total_agents, agent_cards}`. With `?include_gcp_live=true`, it also reads what is registered in Google Cloud's Agent Registry. |
+| `GET` | `/a2a/registry` | Every registered card: `{registry_status, gcp_project_id, gcp_agent_registry_api, total_agents, agent_cards}`. In legacy cloud mode, `?include_gcp_live=true` also reads Google Cloud's Agent Registry (ignored in `APP_RUNTIME=local`). |
 | `POST` | `/a2a/registry/register` | Validates an `AgentCard` and registers it with the in-process A2A bus. Returns `{status, agent_card}`. |
-| `POST` | `/a2a/registry/sync-gcp` | Registers the agent cards and the MCP server in Google Cloud's Agent Registry. This is a catalogue only: agent traffic doesn't go through it. |
+| `POST` | `/a2a/registry/sync-gcp` | Legacy cloud mode only: registers the agent cards and MCP server in Google Cloud's Agent Registry. Returns `403` (`Cloud Agent Registry is disabled in local mode.`) in `APP_RUNTIME=local`. |
 | `POST` | `/a2a/agents/{agent_id}/tasks/send` | Sends a task to an agent. Body: `{intent, payload, sender_agent, workload_token}`; `skill_id` or `skill` are accepted instead of `intent`, and `sender_agent` defaults to `orchestrator`. |
 | `POST` | `/a2a/delegate` | Sends a full `AgentMessage` (`{sender_agent, target_agent, intent, payload, workload_token}`) over the bus. |
 | `POST` | `/agents/workflow` | Runs ingestion, reconciliation, clarification and advice over the transactions in the body. Body: [`FourAgentWorkflowRequest`](#request-bodies). |

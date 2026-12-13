@@ -7,10 +7,10 @@ FDE Pillar 1 (BUILD) & Pillar 2 (GOVERN):
   below is the JSON-RPC 2.0 dispatcher behind `POST /mcp/jsonrpc` (`initialize`, `ping`,
   `tools/list`, `tools/call`). An official `MCPServer` instance is also created and the handlers
   are registered on it best-effort, but it doesn't serve any requests.
-- Exposes 12 tools in the 4 tool domains from the FDE architecture:
+- Exposes 13 tools in the 4 tool domains from the FDE architecture:
   1. Ledger DB (`get_financial_summary`, `get_recent_transactions`, `check_budget_health`,
      `get_learned_rules`, `save_learned_rule`, `resolve_and_update_transactions`)
-  2. Document Store (`list_statements`, `get_ingested_files`)
+  2. Document Store (`list_statements`, `get_ingested_files`, `search_statements`)
   3. Bank & E-mail Connectors (`get_bank_sync_status`)
   4. Deterministic Financial Calculators (`calculate_balance_reconciliation`,
      `calculate_emi_and_shortfall`, `project_savings_capacity`)
@@ -204,6 +204,31 @@ class LedgerMCPServer:
                     "required": [],
                 },
                 "handler": self._tool_get_ingested_files,
+            },
+            "search_statements": {
+                "name": "search_statements",
+                "domain": "document_store",
+                "description": "Semantically searches DLP-redacted bank statement PDFs, monthly ledger chunks, and individual transaction vectors via local pgvector RAG (or returns RAG index status if query is omitted).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Merchant, narration, or financial question to search across indexed statements & transactions.",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "Maximum excerpts to return (1-10, default 5).",
+                            "default": 5,
+                        },
+                        "source_type": {
+                            "type": "string",
+                            "description": "Optional filter: 'transaction', 'statement_pdf', 'ledger', or omit for all.",
+                        },
+                    },
+                    "required": [],
+                },
+                "handler": self._tool_search_statements,
             },
             # ----------------------------------------------------------------
             # 3. Bank & E-mail Connector Tools
@@ -916,6 +941,67 @@ class LedgerMCPServer:
             return {"total_statements": 0, "statements": []}
         finally:
             db.close()
+
+    def _tool_search_statements(
+        self,
+        query: str = "",
+        limit: int = 5,
+        source_type: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Handler for search_statements (Document Store — local pgvector Statement RAG)."""
+        import config
+        import statement_rag
+        from security.dlp import FinancialDLPPipeline
+        from security.model_armor import ModelArmor
+
+        if not config.ENABLE_STATEMENT_RAG:
+            return {
+                "enabled": False,
+                "results": [],
+                "message": "Statement RAG is available in local Ollama mode (APP_RUNTIME=local).",
+            }
+
+        db = self.db_manager or DatabaseManager()
+        owns_db = self.db_manager is None
+        try:
+            clean_query = str(query or "").strip()
+            if not clean_query:
+                return statement_rag.get_status(db.pool)
+            screen = ModelArmor.inspect_prompt(clean_query)
+            if not screen.is_safe:
+                return {
+                    "enabled": True,
+                    "blocked": True,
+                    "results": [],
+                    "message": "Search query blocked by Model Armor prompt screen.",
+                }
+            redacted_query, _ = FinancialDLPPipeline().redact(clean_query)
+            clean_source = (
+                source_type
+                if source_type in ("statement_pdf", "ledger", "transaction")
+                else None
+            )
+            excerpts = statement_rag.retrieve(
+                db.pool,
+                redacted_query,
+                limit=limit,
+                source_type=clean_source,
+            )
+            return {
+                "enabled": True,
+                "model": config.OLLAMA_EMBED_MODEL,
+                "count": len(excerpts),
+                "results": [ex.to_dict(f"S{idx}") for idx, ex in enumerate(excerpts, 1)],
+            }
+        except Exception as error:
+            return {
+                "enabled": True,
+                "results": [],
+                "error": f"Statement search unavailable: {error}",
+            }
+        finally:
+            if owns_db:
+                db.close()
 
     def _tool_get_ingested_files(self, limit: int = 20) -> Dict[str, Any]:
         """Handler for get_ingested_files (Document Store SHA-256 ledger)."""

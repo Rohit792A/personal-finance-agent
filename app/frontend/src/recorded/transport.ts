@@ -85,6 +85,22 @@ function questionList(questions: readonly string[]): string {
 
 async function answerRead(manifest: RecordedManifest, path: string, query: URLSearchParams): Promise<RecordedResult> {
   if (path === '/transactions') return reply(200, await answerTransactions(query));
+  if (path === '/rag/status') {
+    return reply(200, {
+      enabled: false,
+      local_runtime: false,
+      embed_model: 'all-minilm',
+      pgvector_installed: false,
+      table_ready: false,
+      total_chunks: 0,
+      statement_pdfs: 0,
+      ledger_months: 0,
+      transaction_vectors: 0,
+      verified_transaction_vectors: 0,
+      documents: [],
+      hint: 'Statement RAG runs in local Ollama mode.',
+    });
+  }
   const route = recordedRoute(manifest, 'GET', path, query);
   if (route) return replay(route);
   if (/^\/transactions\/\d+\/clarification-audio$/.test(path)) {

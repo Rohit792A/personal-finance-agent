@@ -1,19 +1,17 @@
 # Enterprise Agent Architecture & FDE Production Specification
 ## Personal Finance AI — Autonomous Financial Intelligence Platform
 
-**Document Version:** 3.1.0 (accuracy pass)  
-**Status:** Design reference for a personal project. Each section says what the code does today, what is a local stand-in and what is opt-in.  
+**Document Version:** 4.0.0 (Local Ollama + Statement RAG + Firebase Spark Auth update)  
+**Status:** Design reference for a personal project. Primary runtime is **zero-billing local laptop mode (`APP_RUNTIME=local`)** using local Ollama + Statement RAG + free Firebase Spark Auth + hosted Supabase Postgres; legacy Google Cloud (Vertex AI + Cloud Run) remains documented where applicable.  
 **Target Audience:** Enterprise Architects, Staff Engineers, Unit Heads (UH), Security Officers (CISO/SecOps)  
 **Framework Reference:** the four FDE pillars for production agents: Build, Govern, Scale, Optimize  
 
-> **Accuracy pass, 2 Nov 2026:** this specification described parts of the design as built that the code implements as local stand-ins, behind configuration flags, or not at all. Corrected below, with the evidence in `decision.md`:
-> - Model Armor and Cloud DLP start with local regex layers; the Google APIs (`MODEL_ARMOR_TEMPLATE`, `SDP_ENABLED=1`) and Cloud Trace export (`ENABLE_CLOUD_TRACE=1`) default off locally and were wired up and enabled on both Cloud Run backends on 2 Nov 2026 (DEC-063, DEC-065).
-> - SPIFFE / Workload Identity Federation is a local stand-in: HMAC-signed tokens with SPIFFE-style IDs, issued and checked in one process.
-> - Gemini doesn't call the MCP tools: the backend calls them in-process and puts the results in the prompt. The server has 12 tools.
-> - A2A delegation runs in-process through the Agent Cards; nothing goes over the network between agents.
-> - The tiers use two models, Gemini 3.5 Flash-Lite and Flash, with no thinking budgets (DEC-042).
-> - Context caching can't activate with today's ~167-token persona; the ~2,500-token prefix and the 75% and 50–70% savings had no source and were removed.
-> - The autorater scores fixed examples with rules, and its table now shows the thresholds in the code.
+> **Architecture update, 13 Dec 2026 (DEC-076 / DEC-077):** this specification now covers **both** the primary **Zero-Billing Local Laptop runtime (`APP_RUNTIME=local`)** and the preserved **Legacy GCP Cloud Run runtime (`APP_RUNTIME=legacy`)**:
+> - **All 5 Agents (`orchestrator`, `ingestion-agent`, `reconciliation-agent`, `clarification-agent`, `advisor-agent`) and all 12 MCP tools work identically without paid Google services.** In `APP_RUNTIME=local`, zero Vertex AI or paid GCP APIs are imported or called.
+> - **LLM & Embeddings**: Local **Ollama** (`qwen3:1.7b` chat/structured extraction, `all-minilm` 384-d embeddings, loopback-only, cloud tags blocked) replaces Vertex AI Gemini 3.5.
+> - **Statement RAG**: New private `pgvector` retrieval pipeline (`app/statement_rag.py` → `pfa_private.statement_chunks` on Supabase) injects up to 3 DLP-redacted, cited statement excerpts (`[S1]`–`[S3]`) alongside deterministic MCP ledger totals in `FinancialAdvisor._local_chat()`.
+> - **Sign-In**: Keeps free **Firebase Spark Auth** (`LOCAL_AUTH_MODE=firebase`, RS256 public cert verification via `google-auth` + `AUTH_ALLOWED_USERS`), with an optional offline local-access-key mode (`LOCAL_AUTH_MODE=key`).
+> - **Guardrails, Tracing & Eval**: Local Model Armor regex, local DLP regex, HMAC/SPIFFE agent tokens, MCP tool allowlists, HITL approval gates, in-memory OpenTelemetry (`find_weakest_step()`), and the rule-based Autorater all run 100% locally. Paid Cloud Model Armor, Cloud DLP/SDP, Cloud Trace export, Vertex Context Caching, and Cloud Agent Registry sync are auto-disabled in `APP_RUNTIME=local`.
 
 ---
 
@@ -38,7 +36,20 @@ This specification describes how the Personal Finance AI platform moved from a *
 +-----------------------------------------------------------------------------------+
 ```
 
-While both paradigms utilize state-of-the-art Gemini foundation models, an enterprise agent incorporates robust architectural "organs" to enforce strict security boundaries, session isolation, determinism, governance, and cost controls. In this codebase some of those organs are local stand-ins and some are opt-in; the sections below say which.
+While the legacy cloud deployment used Gemini on Vertex AI, the platform's decoupled FDE organs (MCP tool plane, in-process A2A bus, local Model Armor & DLP regex, SPIFFE/HMAC agent identities, OpenTelemetry tracing, and rule-based autorater) allow the entire 5-agent stack to run **zero-billing on a personal laptop** with local **Ollama + `pgvector` Statement RAG + free Firebase Spark Auth** without rewriting a single agent contract.
+
+### 1.1 Zero-Billing Parity Matrix: Local Laptop (`APP_RUNTIME=local`) vs Legacy GCP (`APP_RUNTIME=legacy`)
+
+| FDE Organ / Agent | Legacy Paid GCP (`APP_RUNTIME=legacy`) | Primary Local Laptop (`APP_RUNTIME=local`, $0/mo) |
+| --- | --- | --- |
+| **Sign-In / Auth** | Firebase Auth + Cloud Scheduler OIDC | **Same Firebase Spark Auth** (free tier, verified locally via public x509 certs; optional `LOCAL_AUTH_MODE=key`) |
+| **1. `orchestrator` + Jarvis** | In-process A2A + optional GCP Agent Registry sync | **Full in-process A2A + Jarvis + browser Web Speech API** (`sync-gcp` → `403`) |
+| **2. `ingestion-agent`** | Gemini 3.5 Flash + Cloud Model Armor/SDP APIs | **Local Ollama (`qwen3:1.7b`, 6-row batches) + optional Tesseract OCR + local Model Armor & DLP regex** (forced human review) |
+| **3. `reconciliation-agent`** | Deterministic Python + SQL + MCP calculator | **Identical — 100% deterministic** |
+| **4. `clarification-agent`** | `learned_rules` → regex → Gemini Flash-Lite + Cloud TTS/STT | **`learned_rules` → regex → local Ollama** + browser Web Speech (`speechSynthesis` / `SpeechRecognition`) |
+| **5. `advisor-agent`** | MCP tools + tiered Gemini Flash/Flash-Lite | **Same 12 MCP tools + Statement RAG (`pgvector` `pfa_private.statement_chunks`, `all-minilm`) + local Ollama** |
+| **Ledger MCP Server** | 12 tools, JSON-RPC 2.0 (`mcp-types`), per-agent ACLs | **Identical — 12 tools, JSON-RPC 2.0, per-agent ACLs & HITL gates** |
+| **Observability & Eval** | In-memory OTel + Cloud Trace export + rule Autorater | **In-memory OTel (`/telemetry/traces`, weakest-step) + rule Autorater (`/eval/benchmark`)** |
 
 ---
 
@@ -47,39 +58,38 @@ While both paradigms utilize state-of-the-art Gemini foundation models, an enter
 ```mermaid
 flowchart TB
     subgraph Client_Layer [Presentation & Client Layer]
-        SPA["React + TypeScript SPA<br/>(Firebase Hosting)"]
-        Audio["Voice: Web Speech API in the browser,<br/>Cloud STT / TTS through the backend"]
+        SPA["React 19 + TypeScript SPA<br/>(Local FastAPI http://localhost:8080 via build:local;<br/>or Legacy Firebase Hosting)"]
+        Audio["Voice: Browser-native Web Speech API<br/>(SpeechRecognition + speechSynthesis; Cloud STT/TTS legacy only)"]
     end
 
     subgraph Govern_Pillar [Pillar 2: GOVERN - Sign-in & Guardrails]
-        Gateway["FastAPI + FirebaseAuthMiddleware<br/>(Firebase ID token on every route)"]
-        ModelArmor["ModelArmor: local regex screen<br/>(+ Model Armor API via MODEL_ARMOR_TEMPLATE, on in prod)"]
-        DLP["FinancialDLPPipeline: local regex PII tokens<br/>(+ Sensitive Data Protection via SDP_ENABLED=1, on in prod)"]
-        AuthMgr["AgentIdentityManager: SPIFFE-style IDs,<br/>HMAC workload tokens, MCP tool allowlists"]
+        Gateway["FastAPI + FirebaseAuthMiddleware<br/>(Free Firebase Spark RS256 ID token + allowlist;<br/>optional offline LOCAL_AUTH_MODE=key)"]
+        ModelArmor["ModelArmor: local regex screen<br/>(Cloud Model Armor API legacy-only)"]
+        DLP["FinancialDLPPipeline: local regex PII tokens<br/>(applied to chat, extracted rows & Statement RAG;<br/>SDP API legacy-only)"]
+        AuthMgr["AgentIdentityManager: SPIFFE-style IDs,<br/>HMAC workload tokens, MCP tool allowlists, HITL gates"]
     end
 
-    subgraph Build_Pillar [Pillar 1: BUILD - Import Pipeline, Orchestrator & Agents]
-        Import["Import pipeline (main.py)"]
-        A2A["A2A task bus (in-process,<br/>agents resolved by Agent Card)"]
-        IngestAgent["Ingestion Agent<br/>(row screening, can run the import pipeline)"]
+    subgraph Build_Pillar [Pillar 1: BUILD - Import Pipeline, RAG & 5-Agent A2A Fleet]
+        Import["Import pipeline (main.py + local_documents.py + local_extraction.py)<br/>pypdf + optional local Tesseract OCR"]
+        RAG["Statement RAG (statement_rag.py)<br/>DLP redact -> 520-char chunks -> pfa_private.statement_chunks (pgvector)"]
+        A2A["A2A task bus (in-process,<br/>5 Agent Cards resolved via AgentRegistry)"]
+        IngestAgent["Ingestion Agent<br/>(row screening, can run import pipeline)"]
         ReconcileAgent["Reconciliation Agent<br/>(self-transfers, alert matching, balance math)"]
-        ClarifyAgent["Clarification Agent<br/>(learned rules, review flags)"]
-        CFOAdvisor["Advisor Agent + AI CFO chat<br/>(advisor.py)"]
+        ClarifyAgent["Clarification Agent<br/>(learned rules, regex, Ollama fallback, review flags)"]
+        CFOAdvisor["Advisor Agent + AI CFO chat<br/>(advisor.py: MCP ledger + top-3 RAG excerpts)"]
     end
 
     subgraph MCP_Plane [Tool Plane: Model Context Protocol]
         MCPLedger["Ledger MCP Server (ledger_server.py)<br/>12 tools: ledger DB, documents, bank sync, calculators"]
     end
 
-    subgraph Optimize_Pillar [Pillar 4: OPTIMIZE - Tiering & Context Size]
-        Router["Keyword tier router"]
-        PrefixCache["Explicit Vertex AI context cache<br/>(opt-in, inactive below 4,096 tokens)"]
-        FlashLite["Gemini 3.5 Flash-Lite<br/>(chat look-ups, voice)"]
-        Flash["Gemini 3.5 Flash<br/>(documents, insights, chat, also the Pro tier)"]
+    subgraph Optimize_Pillar [Pillar 4: OPTIMIZE - Local Ollama Zero-Billing & Bounded Context]
+        Ollama["Loopback-Only Local Ollama (ollama_model.py)<br/>Chat/Extract: qwen3:1.7b · Embed: all-minilm (384-d)<br/>Serialized _model_slot lock · cloud tags blocked"]
+        LegacyGemini["Legacy Cloud Mode (APP_RUNTIME=legacy)<br/>Gemini 3.5 Flash / Flash-Lite + keyword tiering"]
     end
 
     subgraph Scale_Pillar [Pillar 3: SCALE - Evaluation & Telemetry]
-        OTel["OpenTelemetry SDK spans<br/>(bounded in-memory store, Cloud Trace opt-in)"]
+        OTel["OpenTelemetry SDK spans<br/>(bounded in-memory ring buffer; Cloud Trace legacy-only)"]
         AutoRaters["Rule-based autorater<br/>(golden dataset of fixed examples)"]
         HillClimbing["find_weakest_step()<br/>(slowest or most error-prone step)"]
     end
@@ -90,7 +100,11 @@ flowchart TB
     ModelArmor --> DLP
     DLP --> CFOAdvisor
     Gateway -- "uploads" --> Import
-    Import -- "reads documents" --> Flash
+    Import -- "local mode" --> Ollama
+    Import -. "legacy mode" .-> LegacyGemini
+    Import -. "ENABLE_STATEMENT_RAG=1" .-> RAG
+    RAG --> Ollama
+    CFOAdvisor -- "top-3 cited excerpts" --> RAG
     Import -. "screens extracted narrations" .-> ModelArmor
     Gateway -- "workflow, resolver, copilot" --> A2A
     AuthMgr -. "token check" .-> A2A
@@ -106,13 +120,11 @@ flowchart TB
     ReconcileAgent -- "in-process tool calls" --> MCPLedger
     ClarifyAgent -- "in-process tool calls" --> MCPLedger
 
-    CFOAdvisor --> Router
-    Router --> FlashLite
-    Router --> Flash
-    PrefixCache -. "only if created" .-> Flash
+    CFOAdvisor -- "local mode" --> Ollama
+    CFOAdvisor -. "legacy mode" .-> LegacyGemini
 
     Gateway -. "Trace Spans" .-> OTel
-    Router -. "Token usage" .-> OTel
+    Ollama -. "Token usage" .-> OTel
     OTel --> HillClimbing
     HillClimbing -- "included in the report" --> AutoRaters
 ```
@@ -126,7 +138,7 @@ To avoid coupling agent logic to database code, the ledger queries, document sto
 * **Separation of Concerns**: The agents and the AI CFO advisor call tools through `MCPClient.call_tool()`, which calls `LedgerMCPServer.execute_tool()` in the same process. That method checks the caller's tool allowlist and approval flag, records a span and writes an audit row. Gemini doesn't issue tool calls: no tools are passed to the model. `MCPClient.get_vertex_tools()` can turn the schemas into Vertex AI `FunctionDeclaration`s, but nothing calls it today.
 * **Tool Contracts (12 tools in 4 domains)**:
   * Ledger DB: `get_financial_summary(month?)`, `get_recent_transactions(limit, category?)`, `check_budget_health(category, month?)`, `get_learned_rules()`, `save_learned_rule(pattern, category, transaction_type)` and `resolve_and_update_transactions(updates)`. The last two need an approval flag.
-  * Document store: `list_statements()`, `get_ingested_files(limit)`.
+  * Document store: `list_statements()`, `get_ingested_files(limit)`, `search_statements(query?, limit?, source_type?)` (13th tool: semantic search over local pgvector Statement & Ledger RAG, or status when `query` is omitted).
   * Bank connectors: `get_bank_sync_status()`.
   * Calculators: `calculate_balance_reconciliation(opening_balance, closing_balance, total_credits, total_debits)`, `calculate_emi_and_shortfall(current_balance?, upcoming_commitments?)`, `project_savings_capacity(month?)`.
 * **Protocol**: `POST /mcp/jsonrpc` answers `initialize`, `notifications/initialized`, `ping`, `tools/list` and `tools/call` (`LedgerMCPServer.handle_jsonrpc`), building its messages with the official SDK's types (`mcp` and `mcp-types` 2.3.0). The server also creates an official `MCPServer` instance, but requests are dispatched by `handle_jsonrpc`, not by the SDK's server runtime. `GET /mcp/tools` and `POST /mcp/execute` offer the same tools over plain REST.
@@ -139,7 +151,14 @@ Instead of monolithic request handlers, the orchestrator delegates to specialist
 3. **Clarification Agent** (`clarification-agent`): Applies learned payee rules, then keyword rules, and flags what's left (confidence below 85 or "Other") with a question. It saves a new payee rule through `save_learned_rule` when the user confirms a category.
 4. **CFO Advisory Agent** (`advisor-agent`): Runs the shortfall and budget-health calculators and answers questions through the AI CFO advisor (`advisor.py`).
 
-The specialists are deterministic Python code: keyword rules, reference matching, learned rules and the MCP calculators. Gemini is called only by the advisor agent's questions (through `advisor.py`) and, when keyword rules can't map a user's reply to a category, by the voice agent's Flash-Lite classifier. `POST /agents/workflow` runs the four agents in sequence over rows passed in the request and returns them without saving; when the request has no commitments, its shortfall check uses sample ones (rent ₹15,000, EMI ₹12,000). The master category resolver (`/agents/master-resolve`, DEC-057) is rule-based as well: its last tier is labelled `GEMINI_CONTEXTUAL_REASONING`, but it uses the keyword classifier and the amount, without a model call.
+The specialists are primarily deterministic Python code: keyword rules, reference matching, learned rules and the MCP calculators. An LLM is called only by the advisor agent's questions (`advisor.py` — local **Ollama** + Statement RAG in `APP_RUNTIME=local`, or Gemini in legacy mode) and, when keyword rules cannot map a user's reply to a category, by the voice agent's classifier (`VoiceAgent.resolve_category` — local **Ollama** or legacy Flash-Lite). `POST /agents/workflow` runs the four agents in sequence over rows passed in the request and returns them without saving; when the request has no commitments, its shortfall check uses sample ones (rent ₹15,000, EMI ₹12,000). The master category resolver (`/agents/master-resolve`, DEC-057) is rule-based as well: its last tier is labelled `GEMINI_CONTEXTUAL_REASONING`, but it uses the keyword classifier and the amount, without a model call.
+
+### 3.3. Private Statement & Transaction Vector RAG (`app/statement_rag.py`)
+Enabled by default in `APP_RUNTIME=local` (`ENABLE_STATEMENT_RAG=1`, opt out with `0`; startup warns gracefully if `pgvector` is not yet installed). Manages two RLS-protected `pgvector` tables inside `pfa_private` (`REVOKE ALL FROM PUBLIC`, outside exposed API schemas):
+1. **`pfa_private.statement_chunks`**: Uploaded/offline PDF statements (`page >= 1`) and monthly ledger summaries (`Ledger (YYYY-MM)`, `page = 0`), DLP-redacted and chunked (<= 520 chars) with local Ollama `all-minilm` 384-d embeddings.
+2. **`pfa_private.transaction_embeddings`** (DEC-079): One 384-d vector per individual Supabase transaction (`ON DELETE CASCADE` on `transactions(id)`), DLP-redacted and stripped of volatile UTR/reference digits, with a `verified` flag for confirmed/high-confidence rows (`user_locked` or `confidence >= 85%` & specific category).
+
+This powers **three** local capabilities: (a) **vector k-NN categorization** of incoming PDF/receipt/Excel rows (`main.py`, `ai_importer.py`) and Master Category Resolver Tier 8b (`VECTOR_KNN_SIMILARITY`), boosting strong consensus matches to `85–97%` confidence (`requires_human_review = False`) while pre-filling medium matches (`72–84.5%`) for review; (b) **live incremental auto-sync** (`sync_after_mutation()`) whenever rows are uploaded, added, edited, resolved, deleted, or master-resolved; and (c) **hybrid Q&A retrieval** (`FinancialAdvisor._local_chat()` merging up to 5 closest vectors `[S1]`–`[S5]` across individual transactions and statement PDFs alongside verified MCP SQL totals), direct REST endpoints (`GET /rag/status`, `POST /rag/search`, `POST /rag/index-ledger`, `POST /rag/match-category`), the AI CFO UI panel, and the 13th MCP tool `search_statements`.
 
 ---
 
@@ -263,13 +282,19 @@ personal-finance-agent/
 |   |   |-- __init__.py
 |   |   |-- tracer.py               # OpenTelemetry spans, weakest-step analysis, optional Cloud Trace export
 |   |   |-- usage.py                # Token usage read from each Gemini reply
-|   |-- context_cache.py            # Explicit Vertex AI context cache (opt-in) and a local prefix registry
-|   |-- advisor.py                  # AI CFO: model tiering, history compaction, MCP context, guardrails
-|   |-- api.py                      # REST, MCP, A2A and Agent Registry routes
+|   |-- ollama_model.py             # Loopback-only Ollama HTTP client (chat + 384-d embed, cloud-tag guard)
+|   |-- statement_rag.py            # Private pgvector Statement RAG (pfa_private.statement_chunks)
+|   |-- local_documents.py          # Local PDF layout text + optional Tesseract OCR / pypdfium2
+|   |-- local_extraction.py         # Bounded JSON-schema local extraction with forced human-review gating
+|   |-- context_cache.py            # Explicit Vertex AI context cache (legacy opt-in) and local prefix registry
+|   |-- advisor.py                  # AI CFO: local Ollama + Statement RAG + MCP (or legacy tiered Gemini)
+|   |-- api.py                      # REST, MCP, A2A, local SPA serving, and Statement RAG upload hook
 |   |-- frontend/src/shell/
 |   |   |-- AgentRegistryScreen.tsx # React UI for Agent Cards, learned rules and the audit trail
 |-- scripts/
-|   |-- register_gcp_agents.py      # Syncs 5 Agent Cards, 1 MCP server & 9 bindings to Agent Registry
+|   |-- run_local.py                # Primary zero-billing laptop launcher (APP_RUNTIME=local, 127.0.0.1:8080)
+|   |-- index_statements.py         # Offline Statement RAG PDF indexer
+|   |-- register_gcp_agents.py      # Legacy: syncs 5 Agent Cards, 1 MCP server & 9 bindings to GCP Agent Registry
 |-- docs/
 |   |-- FDE_ENTERPRISE_ARCHITECTURE.md # This document
 |   |-- APPLICATION_ARCHITECTURE.md    # System architecture, schema and API

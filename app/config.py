@@ -35,11 +35,16 @@ if _env_path.exists():
             _val = _val.strip().strip('"').strip("'")
             os.environ.setdefault(_key, _val)
 
-# The native launcher explicitly opts into the Google-free runtime.
+# The native launcher explicitly opts into the local Ollama runtime (zero paid GCP services).
 APP_RUNTIME = os.getenv("APP_RUNTIME", "legacy").strip().lower()
 if APP_RUNTIME not in {"legacy", "local"}:
     raise ValueError("APP_RUNTIME must be local or legacy.")
 LOCAL_RUNTIME = APP_RUNTIME == "local"
+# Local auth mode: "firebase" keeps free Firebase Spark sign-in (Google / email+password);
+# "key" uses a local access key file (data/local-access.key) for fully offline sign-in.
+LOCAL_AUTH_MODE = os.getenv("LOCAL_AUTH_MODE", "firebase").strip().lower()
+if LOCAL_AUTH_MODE not in {"firebase", "key"}:
+    raise ValueError("LOCAL_AUTH_MODE must be firebase or key.")
 LOCAL_ACCESS_KEY = os.getenv("LOCAL_ACCESS_KEY", "")
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3:1.7b")
@@ -47,7 +52,11 @@ OLLAMA_EMBED_MODEL = os.getenv("OLLAMA_EMBED_MODEL", "all-minilm")
 OLLAMA_CONTEXT = int(os.getenv("OLLAMA_CONTEXT", "2048"))
 OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "120"))
 LOCAL_OCR_COMMAND = os.getenv("LOCAL_OCR_COMMAND", "")
-ENABLE_STATEMENT_RAG = LOCAL_RUNTIME and os.getenv("ENABLE_STATEMENT_RAG", "0") == "1"
+# Enabled by default in local laptop mode (set ENABLE_STATEMENT_RAG=0 to opt out);
+# stays off in legacy cloud mode.
+ENABLE_STATEMENT_RAG = LOCAL_RUNTIME and os.getenv("ENABLE_STATEMENT_RAG", "1").strip().lower() not in {
+    "0", "false", "off", "no",
+}
 
 if LOCAL_RUNTIME:
     # Ignore inherited deployment flags when running the local application.

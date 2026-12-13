@@ -4,8 +4,9 @@ import { CenteredMessage } from '../ui/CenteredMessage';
 import { Spinner } from '../ui/Spinner';
 import { AuthContext, type AuthContextValue, type SessionUser } from './AuthContext';
 
-const FirebaseAuthProvider =
-  import.meta.env.MODE === 'local-app' ? null : lazy(() => import('./FirebaseAuthProvider'));
+const useLocalKeyAuth =
+  import.meta.env.MODE === 'local-app' && import.meta.env.VITE_LOCAL_AUTH_MODE === 'key';
+const FirebaseAuthProvider = useLocalKeyAuth ? null : lazy(() => import('./FirebaseAuthProvider'));
 
 function LocalAuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<SessionUser | null>(null);
@@ -53,7 +54,7 @@ function LocalAuthProvider({ children }: { children: ReactNode }) {
 export function AuthProvider({ children }: { children: ReactNode }) {
   if (!FirebaseAuthProvider) return <LocalAuthProvider>{children}</LocalAuthProvider>;
   return (
-    <Suspense fallback={<CenteredMessage title="Loading?" icon={<Spinner />} busy />}>
+    <Suspense fallback={<CenteredMessage title="Loading…" icon={<Spinner />} busy />}>
       <FirebaseAuthProvider>{children}</FirebaseAuthProvider>
     </Suspense>
   );

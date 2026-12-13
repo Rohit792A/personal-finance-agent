@@ -1,107 +1,92 @@
 # Application Architecture (AA) Specification
 ## Personal Finance AI — Autonomous Financial Intelligence Platform
 
-**Document Version:** 3.1.0 (accuracy pass)  
-**Status:** Describes the code on `main` as of 2 Nov 2026. The app runs in production for its author; it is a personal project.  
+**Document Version:** 4.0.0 (Local Ollama + Firebase Spark Auth + Statement RAG update)  
+**Status:** Describes the code on `main` as of 13 Dec 2026. Primary runtime is **zero-billing local laptop hosting** (`APP_RUNTIME=local`: local Ollama + free Firebase Spark Auth + hosted Supabase Postgres & `pgvector` Statement RAG). Legacy GCP Cloud Run (`APP_RUNTIME=legacy`) and the static GitHub Pages recorded demo remain supported in the same codebase.  
 **Target Audience:** Enterprise Architects, Staff Engineers, Tech Leads, DevOps & Security Engineers  
-**Enterprise Specification:** [FDE Enterprise Agent Architecture](FDE_ENTERPRISE_ARCHITECTURE.md)  
-**Live Production Web Application (Firebase Hosting):** [https://personal-finance-agent-507010.web.app](https://personal-finance-agent-507010.web.app) (sign-in required)  
-**Production Backends (Google Cloud Run):** `finance-backend` (personal, `asia-northeast1`): `https://finance-backend-328452160072.asia-northeast1.run.app`; `finance-backend-demo` (demo, `asia-northeast3`): `https://finance-backend-demo-328452160072.asia-northeast3.run.app`. Every route except `/health` needs a Firebase sign-in.  
-**Interactive API Documentation (Swagger):** off in production. Set `ENABLE_API_DOCS=1` to serve `/docs`, `/redoc` and `/openapi.json` on a local backend.  
-**System Health Check:** `GET /health` on either backend (the only public route)
+**Enterprise Specification:** [FDE Enterprise Agent Architecture](FDE_ENTERPRISE_ARCHITECTURE.md) | **Local Setup Guide:** [LOCAL_OLLAMA.md](LOCAL_OLLAMA.md)  
+**Primary Runtime (Local Laptop):** `http://localhost:8080` (`scripts/run_local.py`, `APP_RUNTIME=local`, serves both FastAPI and the `npm run build:local` SPA; bound strictly to `127.0.0.1`).  
+**Public Portfolio Demo (Static, Zero-Backend):** `https://rohit792a.github.io/personal-finance-agent/` (`npm run build:recorded`).  
+**Legacy Cloud Deployment (`APP_RUNTIME=legacy`):** Firebase Hosting (`personal-finance-agent-507010.web.app`) + Cloud Run `finance-backend` (`asia-northeast1`) & `finance-backend-demo` (`asia-northeast3`).  
+**Interactive API Documentation (Swagger):** off by default. Set `ENABLE_API_DOCS=1` to serve `/docs`, `/redoc` and `/openapi.json` locally.  
+**System Health Check:** `GET /health` (public)
 
-> **Accuracy pass, 2 Nov 2026:** this spec was brought in line with the code. It still described Gemini 2.5 (replaced by Gemini 3.5 on 20 Oct 2026, DEC-042), a `us-central1` backend that was deleted on 18 Oct 2026 (DEC-025), a vanilla-JS dark UI, wildcard CORS, a three-table schema and a function-calling advisor. Earlier revisions also had local-regex-only guardrails; the Google Cloud Model Armor API, Sensitive Data Protection and Cloud Trace export were wired up behind opt-in flags in DEC-063 and enabled on both deployed Cloud Run backends in DEC-065. The capability list, diagrams, schema and API table below now match `main`.
+> **Architecture update, 13 Dec 2026 (DEC-076 / DEC-077):** the primary runtime moved off paid Google Cloud services (Vertex AI, Cloud Run, Secret Manager, GCS, Cloud Speech, Cloud Model Armor/SDP APIs, Cloud Trace) onto a **zero-billing local laptop architecture**: local **Ollama** (`qwen3:1.7b` + `all-minilm`), free **Firebase Spark Auth** (RS256 ID tokens verified locally via public certs; optional offline `LOCAL_AUTH_MODE=key`), and **hosted Supabase Postgres + `pgvector` Statement RAG** (`pfa_private.statement_chunks`). All 5 A2A agents, all 12 MCP tools, local Model Armor/DLP regex guardrails, in-memory OpenTelemetry tracing, and the rule-based Autorater run fully locally. The legacy GCP Cloud Run deployment path remains intact behind `APP_RUNTIME=legacy`.
 
 ---
 
 ## 1. Executive Summary & Solution Context
 
-**Personal Finance AI** is a personal finance system for Indian bank accounts. It ingests heterogeneous financial documents (receipts, multi-page PDF bank statements, Excel spreadsheets and Gmail bank alerts), extracts structured transactions with Gemini on Vertex AI, categorizes them, detects transfers between the owner's own accounts, reconciles everything into one ledger and offers CFO-style insights and chat on top.
+**Personal Finance AI** is a personal finance ledger and 5-agent AI CFO for Indian bank accounts. It ingests heterogeneous financial documents (searchable/scanned PDF bank statements, receipt images, Excel spreadsheets, and—in legacy cloud mode—Gmail bank alerts), extracts structured transactions with **local Ollama** (or legacy Gemini on Vertex AI), categorizes and reconciles them into one deduplicated PostgreSQL ledger on **Supabase**, indexes statement excerpts into **`pgvector` Statement RAG**, and serves CFO insights, cited chat, and voice/text clarification on top.
 
-### Core Capabilities & FDE Pillars:
-1. **Multimodal Ingestion (Build)**: Reads receipt images (PNG/JPG), multi-page bank statements (PDF, two pages per Gemini call, up to six calls in parallel) and Excel workbooks (XLS/XLSX, one sheet per file) with Gemini 3.5 Flash on Vertex AI. Gmail bank alerts and statement attachments arrive over IMAP.
-2. **Model Context Protocol (MCP) & Agent2Agent (Build)**: A Ledger MCP server with 12 tools, served as JSON-RPC 2.0 at `POST /mcp/jsonrpc`. The agents and the AI CFO advisor call it in-process; Gemini is not given the tools (there is no function calling). An orchestrator and four specialist agents publish A2A Agent Cards at `/.well-known/agent.json`, registered in Google Cloud Agent Registry (DEC-050); delegation between them runs in-process.
-3. **Guardrails (Govern)**: A local regex prompt-injection screen and local regex PII tokenisation run on chat messages before they reach Gemini, and on the narrations extracted from statements and receipts before they are saved. The documents themselves go to Gemini as uploaded. Behind flags that default off locally and are enabled on both deployed Cloud Run backends (`DEC-065`), the Google Cloud Model Armor API (`MODEL_ARMOR_TEMPLATE`, `us-central1` templates) and Sensitive Data Protection (`SDP_ENABLED=1`) add managed screening (including advisor replies) and Indian PII detection with automatic regex fallback.
-4. **Deduplication & Idempotency (Govern)**: A SHA-256 file hash skips a statement or spreadsheet file that was already imported. Rows are upserted on a SHA-256 row signature (`date|amount|description|type`) and reconciled against existing rows by a shared 12-digit UPI/IMPS reference or matching amount and wording, so an overlapping statement or Gmail alert updates the existing row instead of adding a copy (DEC-034).
-5. **Evaluation & Tracing (Scale)**: A rule-based autorater (`GET /eval/benchmark`) scores the fixed examples stored in a small golden dataset; it calls no model and is not an LLM judge. OpenTelemetry spans (one trace per chat, insights request or upload) are kept in a bounded in-memory store behind `GET /telemetry/traces` and exported to Cloud Trace when `ENABLE_CLOUD_TRACE=1` (defaults off locally; enabled on both deployed backends in DEC-065).
-6. **Model Tiering & Context Size (Optimize)**: A keyword router sends simple look-ups to Gemini 3.5 Flash-Lite and everything else to Gemini 3.5 Flash; the "Pro" tier also defaults to `gemini-3.5-flash` (DEC-042). Chat history beyond the last four messages is condensed into a short summary. Explicit Vertex AI context caching is implemented (`ENABLE_VERTEX_CONTEXT_CACHE=1`, off) but can't activate with today's prompt: the static persona is about 167 tokens, and gemini-3.5-flash caches only 4,096 tokens or more (DEC-063).
-7. **Interactive Voice & Natural Language Clarification**: Low-confidence rows get a spoken question from Google Cloud Text-to-Speech (`en-US-Neural2-F`). Replies are transcribed by Google Cloud Speech-to-Text (`en-US`), with Gemini 3.5 Flash-Lite as the transcription fallback, and mapped to a category by keyword rules first and Flash-Lite second.
-8. **Single Page Application (SPA)**: A React 19 + TypeScript shell (Vite, Tailwind CSS, React Router, Firebase Auth), light theme first with a dark option. Seven of the eight screens are still the original vanilla-JS components running inside the shell; the Agent Registry screen is React.
+### Core Capabilities & FDE Pillars (Local Laptop Primary + Legacy Cloud Compatibility):
+1. **Local Structured Ingestion & Statement RAG (Build)**: In `APP_RUNTIME=local`, searchable PDFs (`pypdf`) and Excel workbooks (`pandas`) are read in 6-row bounded batches by local **Ollama** (`qwen3:1.7b`, schema-constrained JSON, `app/local_extraction.py`) with row-count validation and forced human review (`confidence=0`, `requires_human_review=True`). Receipt images and scanned PDF pages use optional local **Tesseract OCR** (`LOCAL_OCR_COMMAND`) + `pypdfium2`. With `ENABLE_STATEMENT_RAG=1`, uploaded PDFs (and offline files via `scripts/index_statements.py`) are DLP-redacted, chunked (520 chars), embedded locally (`all-minilm`, 384-d), and stored in RLS-locked `pfa_private.statement_chunks` (`pgvector`) for cited `[S1]`–`[S3]` retrieval. *(In `APP_RUNTIME=legacy`, Gemini 3.5 Flash reads 2 PDF pages per call in parallel and Gmail sync runs via IMAP.)*
+2. **5-Agent A2A Fleet & 13-Tool Ledger MCP Server (Build)**: The root `orchestrator` plus 4 specialist agents (`ingestion-agent`, `reconciliation-agent`, `clarification-agent`, `advisor-agent`) publish A2A Agent Cards at `/.well-known/agent.json` (stored in Supabase `agent_registry`) and delegate in-process via `A2AOrchestrator`. All ledger & RAG tools (13 tools across 4 domains, including `search_statements` for local pgvector RAG) are exposed by `LedgerMCPServer` (`POST /mcp/jsonrpc`, `mcp-types` 2.3.0) and called in-process with per-agent ACLs and HITL approval gates. Zero paid GCP APIs are needed (optional GCP Agent Registry sync returns `403` in local mode).
+3. **Guardrails & Local Isolation (Govern)**: Local **Model Armor regex** (prompt-injection blocking/redaction) and local **DLP regex** (PAN, Aadhaar, IFSC, card, email, phone, UPI VPA tokenization while keeping 12-digit UPI/IMPS refs) run in all modes—covering chat prompts, extracted narrations, and Statement RAG chunks before embedding. `app/ollama_model.py` enforces loopback-only `http://127.0.0.1` / `localhost` origins and blocks `*-cloud` tags; `APP_RUNTIME=local` auto-clears paid GCP flags (`MODEL_ARMOR_TEMPLATE`, `SDP_ENABLED`, `ENABLE_CLOUD_TRACE`, `ENABLE_VERTEX_CONTEXT_CACHE`).
+4. **Deduplication & Idempotency (Govern)**: A SHA-256 file hash (`ingested_files`) skips already-imported files (and in local mode, spreadsheets claim their hash atomically inside `save_transactions_batch`). Rows upsert on a SHA-256 `row_signature` and cross-source reconcile by 12-digit reference number or matching date/amount/wording; edited rows set `user_locked = TRUE`.
+5. **Evaluation & Tracing (Scale)**: A rule-based autorater (`GET /eval/benchmark`) scores fixed examples in `golden_dataset.json` with zero LLM/cloud calls. OpenTelemetry spans (one root trace per chat, insights, upload, or agent workflow) live in a bounded in-memory ring buffer behind `GET /telemetry/traces` with `find_weakest_step()` bottleneck analysis.
+6. **Inference Optimization (Optimize)**: In `APP_RUNTIME=local`, all model tiers (`MODEL_NAME`, `MODEL_LITE`, `MODEL_PRO`) map to local `OLLAMA_MODEL`, inference calls serialize through `_model_slot` for 8 GB RAM laptops, chat sends a bounded 2-turn redacted sliding window + truncated MCP snapshot + up to 3 RAG excerpts (`distance <= 0.68`), and structured calls cap output tokens (`num_predict`). *(In `APP_RUNTIME=legacy`, keyword tiering routes between Gemini 3.5 Flash-Lite and Flash with 4-turn sliding compaction.)*
+7. **Browser-Native Voice & Natural Language Clarification**: Jarvis Copilot (`MasterCopilotDock.tsx`) and the review modal (`modal.js`) use the **browser's native Web Speech API** (`SpeechRecognition` + `speechSynthesis`) with zero Cloud Speech cost; `/transactions/{id}/clarification-audio` returns `503` in local mode so the modal automatically speaks via `window.speechSynthesis`. Category mapping checks `learned_rules` → deterministic Indian-finance regex (`CATEGORY_RULES`) → local **Ollama** fallback (`VoiceAgent.resolve_category`).
+8. **Single Page Application & Free Firebase Spark Auth**: React 19 + TypeScript shell (Vite, Tailwind CSS, React Router). `npm run build:local` (`--mode local-app`) keeps free **Firebase Spark Auth** (Google popup + demo email/password, verified locally by FastAPI via public x509 certs; or optional offline `LOCAL_AUTH_MODE=key`) and talks same-origin to `http://localhost:8080`.
 
 ---
 
 ## 2. High-Level System Architecture
 
-The browser loads the SPA from Firebase Hosting and calls a FastAPI backend on Cloud Run. One container image runs as two services, personal and demo, each with its own Supabase Postgres database, service account and secrets.
+### 2.1 Primary Topology: Local Laptop + Ollama + Firebase Spark Auth + Supabase + Statement RAG (`APP_RUNTIME=local`)
 
 ```mermaid
 flowchart TB
-    subgraph Client_Tier [Client & Presentation Tier]
-        FirebaseHosting["Firebase Hosting CDN<br/>(personal-finance-agent-507010.web.app)"]
-        SPA["React 19 + TypeScript shell (Vite, Tailwind)<br/>legacy vanilla-JS screens inside"]
-        Browser["Modern Browser Client<br/>(keeps the AI CFO chat history in page state)"]
+    subgraph Client_Tier [Local Browser Client]
+        Browser["Browser on Laptop<br/>React 19 + TypeScript SPA (npm run build:local)<br/>Native Web Speech API (Jarvis + Clarification)"]
     end
 
-    subgraph Ingress_Tier [Serverless Ingress]
-        CloudRun["Google Cloud Run<br/>finance-backend (asia-northeast1, personal)<br/>finance-backend-demo (asia-northeast3, demo)"]
-        Uvicorn["Uvicorn ASGI Server<br/>(FastAPI, Firebase ID token on every route)"]
+    subgraph Auth_Free [Free Tier Identity]
+        FirebaseAuth["Firebase Spark Auth (Free)<br/>Google Popup / Demo Email+Password<br/>(Optional offline mode: LOCAL_AUTH_MODE=key)"]
     end
 
-    subgraph Application_Tier [Application Layer]
-        API["FastAPI app (api.py)"]
-        Router["Import pipeline (main.py)"]
-
-        subgraph Agents [AI Readers, Advisor and Agents]
-            ReceiptAgent["Receipt reader (extractor.py)<br/>Gemini 3.5 Flash"]
-            StmtAgent["Statement reader (statement_agent.py)<br/>Gemini 3.5 Flash, 2 pages per call"]
-            SpreadsheetAgent["Spreadsheet importer (ai_importer.py)<br/>pandas + Gemini 3.5 Flash"]
-            VoiceClarifier["Voice agent (voice_agent.py)<br/>Cloud STT + TTS, Flash-Lite fallback"]
-            CFOAdvisor["AI CFO advisor (advisor.py)<br/>Vertex AI start_chat, Flash-Lite / Flash tiers"]
-            MCP["Ledger MCP server (mcp/ledger_server.py)<br/>12 tools, called in-process"]
+    subgraph Local_Backend [Local Laptop Backend: scripts/run_local.py on 127.0.0.1:8080]
+        Uvicorn["FastAPI + Uvicorn (APP_RUNTIME=local)<br/>FirebaseAuthMiddleware (RS256 local cert verification + allowlist)"]
+        Pipeline["Import Pipeline (main.py)<br/>pypdf + optional local Tesseract OCR"]
+        subgraph FiveAgents [5 In-Process A2A Agents + 12 MCP Tools]
+            Orch["1. orchestrator (AgenticCFOOrchestrator + Jarvis)"]
+            Ingest["2. ingestion-agent (Model Armor + DLP regex)"]
+            Reconcile["3. reconciliation-agent (dedupe + balance math)"]
+            Clarify["4. clarification-agent (learned_rules + regex + Ollama)"]
+            Advisor["5. advisor-agent (MCP tools + Statement RAG + Ollama)"]
+            MCP["Ledger MCP Server (12 tools, mcp-types JSON-RPC 2.0)"]
         end
+        RAG["Statement RAG (statement_rag.py)<br/>DLP redact -> 520-char chunks -> 384-d embed"]
+        OTel["In-Memory OpenTelemetry + Rule Autorater"]
     end
 
-    subgraph Data_Tier [Data & Persistence Tier]
-        Supabase["Supabase Postgres<br/>(personal: Tokyo pooler, demo: Seoul pooler)"]
-        ConnPool["SQLAlchemy Pool<br/>(pg8000 driver, pre-ping)"]
+    subgraph Local_AI [Loopback-Only Local Ollama: 127.0.0.1:11434]
+        OllamaChat["Chat & Structured Extraction<br/>qwen3:1.7b (serialized _model_slot)"]
+        OllamaEmbed["Local Embeddings<br/>all-minilm (384 dimensions)"]
     end
 
-    subgraph Google_Cloud [Google Cloud Platform Services]
-        VertexAI["Vertex AI, global endpoint<br/>(gemini-3.5-flash, gemini-3.5-flash-lite)"]
-        CloudTTS["Google Cloud Text-to-Speech"]
-        CloudSTT["Google Cloud Speech-to-Text"]
-        SecretMgr["Secret Manager"]
-        GCS["Cloud Storage<br/>(private statement PDFs)"]
+    subgraph Data_Tier [Hosted Supabase PostgreSQL (Free Tier)]
+        Supabase["Supabase Postgres (TLS + RLS on all tables)<br/>transactions · budgets · learned_rules · agent_registry"]
+        PgVector["pfa_private.statement_chunks (pgvector)<br/>REVOKE ALL FROM PUBLIC + RLS"]
     end
 
-    Browser --> FirebaseHosting
-    FirebaseHosting --> SPA
-    SPA -- "REST + Bearer token, chat history sent each turn" --> CloudRun
-    CloudRun --> Uvicorn
-    Uvicorn --> API
-
-    API --> Router
-    Router --> ReceiptAgent
-    Router --> StmtAgent
-    Router --> SpreadsheetAgent
-    API --> VoiceClarifier
-    API --> CFOAdvisor
-
-    ReceiptAgent --> VertexAI
-    StmtAgent --> VertexAI
-    SpreadsheetAgent --> VertexAI
-    VoiceClarifier --> CloudTTS
-    VoiceClarifier --> CloudSTT
-    VoiceClarifier --> VertexAI
-    CFOAdvisor -- "start_chat(history=vertex_history)" --> VertexAI
-    CFOAdvisor -- "4 tool calls per turn, results put in the prompt" --> MCP
-
-    API --> ConnPool
-    MCP --> ConnPool
-    ConnPool --> Supabase
-    API --> SecretMgr
-    API --> GCS
+    Browser -- "Free Firebase Sign-In" --> FirebaseAuth
+    Browser -- "Same-origin HTTP + Bearer ID token" --> Uvicorn
+    Uvicorn --> Pipeline & Orch & Advisor
+    Orch --> Ingest & Reconcile & Clarify & Advisor
+    Orch & Reconcile & Clarify & Advisor --> MCP
+    Pipeline & Clarify & Advisor --> OllamaChat
+    Pipeline -- "ENABLE_STATEMENT_RAG=1" --> RAG
+    Advisor -- "top-3 excerpts <= 0.68" --> RAG
+    RAG --> OllamaEmbed
+    RAG --> PgVector
+    Uvicorn & MCP & Pipeline --> Supabase
+    Uvicorn & Orch & Advisor -.-> OTel
 ```
+
+### 2.2 Legacy Cloud Topology (`APP_RUNTIME=legacy`, Preserved)
+
+The legacy cloud mode hosts the SPA on Firebase Hosting and runs one container image as two Cloud Run services (`finance-backend` in Tokyo, `finance-backend-demo` in Seoul) backed by Vertex AI Gemini 3.5 Flash / Flash-Lite, Secret Manager, Cloud Storage, Cloud Speech/TTS, Gmail IMAP sync, Cloud Scheduler, and opt-in Cloud Model Armor / SDP / Cloud Trace APIs.
 
 ---
 
@@ -128,70 +113,39 @@ flowchart TB
     - `toast.js`: Text-only notification queue supporting stacked alerts.
 
 ### 3.2. FastAPI Application & REST Gateway
-- **Path**: `app/api.py`
-- **Deployment**: Google Cloud Run, one image as two services: `finance-backend` (`asia-northeast1`, up to 3 instances) and `finance-backend-demo` (`asia-northeast3`, up to 2 instances), both scaling to zero (`scripts/deploy_backend.sh`).
+- **Path**: `app/api.py`, launched primarily via `scripts/run_local.py` (`APP_RUNTIME=local`) on `127.0.0.1:8080` (legacy cloud deployment: two Cloud Run services `finance-backend` and `finance-backend-demo`).
 - **Framework**: FastAPI (Asynchronous Server Gateway Interface / ASGI via Uvicorn).
 - **Security & Middleware**:
-  - `FirebaseAuthMiddleware` (`app/auth.py`): every route except `/health` needs a Firebase ID token (RS256, verified against Google's certificates) from an allowlisted `email[:provider]`; `/internal/*` accepts only Cloud Scheduler OIDC tokens.
-  - `CORSMiddleware` allows only the Firebase Hosting origins and the local development ports (override with `CORS_ALLOWED_ORIGINS`).
-  - Automatic JSON request validation and response serialization via Pydantic models (`TransactionCreate`, `TransactionUpdate`, `BudgetUpdate`, `ChatRequest`, ...).
-  - Uploads: a type allowlist (`.pdf`, `.jpg`, `.jpeg`, `.png`, `.xlsx`, `.xls`), a 25 MB cap, a random folder per upload under `temp_uploads/` and a sanitised file name; the folder is deleted after processing.
-  - Demo environment: daily AI limits per feature, counted atomically in Postgres (HTTP 429 once reached); Gmail routes return 403.
+  - `FirebaseAuthMiddleware` (`app/auth.py`): every route except `/health`, `/assets/*`, and the SPA HTML shell requires a verified **Firebase Spark ID token** (RS256, checked locally via `google-auth` public x509 certs + `AUTH_ALLOWED_USERS` allowlist) by default in both local and legacy modes. Setting `LOCAL_AUTH_MODE=key` switches local mode to constant-time `LOCAL_ACCESS_KEY` verification. `/internal/*` returns `403` in local mode and accepts only Cloud Scheduler OIDC tokens in legacy cloud mode.
+  - `CORSMiddleware` allows only localhost/127.0.0.1 dev ports and the Firebase Hosting origins (override with `CORS_ALLOWED_ORIGINS`).
+  - Uploads: type allowlist (`.pdf`, `.jpg`, `.jpeg`, `.png`, `.xlsx`, `.xls`), 25 MB cap, random per-upload folder under `temp_uploads/`, sanitized filename, deleted after processing. When `ENABLE_STATEMENT_RAG=1`, PDF uploads also invoke `statement_rag.index_pdf()`.
 
 ### 3.3. Document Ingestion & AI Routing Pipeline
-- **Path**: `app/main.py`, `app/extractor.py`, `app/statement_agent.py`, `app/ai_importer.py`
-- **Routing Decision Tree**:
-  - **`.pdf` Files**: A file that was already imported (same SHA-256) is skipped before any AI call. A password-protected PDF is unlocked first, with the password sent with the upload (used in memory only) or a saved statement password (Secret Manager); the unlocked copy replaces the temporary upload. `StatementExtractor` sends the PDF to `gemini-3.5-flash` two pages per call (`STATEMENT_PAGES_PER_CALL`), up to six calls in parallel (`STATEMENT_PARALLEL_CALLS`). A cut-off or short reply is read again in smaller pieces, and a page that still fails stops the import, so a statement is never saved half-read (DEC-060). Gemini answers in JSON (`response_mime_type`), validated into `StatementData`, with `is_self_transfer` and a 0–100 confidence per row.
-  - **`.png`, `.jpg`, `.jpeg` Files**: Routed to `ReceiptExtractor`, which extracts date, total amount, merchant description, category, confidence and `is_self_transfer` into `ReceiptData`.
-  - **`.xlsx`, `.xls` Files**: Routed to `AISpreadsheetImporter`. A file that was already imported (same SHA-256) is skipped; otherwise pandas reads the "Transactions" sheet (or the first sheet) and Gemini parses its expense and income tables verbatim. CSV files are not accepted.
-- **After extraction** (PDF and receipt routes): each narration is screened for prompt injection (local regex; plus the Model Armor API when configured) and its PII is tokenised (local regex; plus Sensitive Data Protection when enabled), keeping 12-digit reference numbers for reconciliation. Learned payee rules are applied, and rows with confidence below 85 or a category the database doesn't know are flagged for review. Every route then saves through `DatabaseManager.save_transactions_batch()`, which reconciles each row against the ledger. A year guard (`date_guard.py`) keeps extracted dates in the document's period (DEC-035).
+- **Path**: `app/main.py`, `app/extractor.py`, `app/statement_agent.py`, `app/ai_importer.py`, `app/local_documents.py`, `app/local_extraction.py`, `app/ollama_model.py`, `app/statement_rag.py`
+- **Local Ollama Mode (`APP_RUNTIME=local`, primary)**:
+  - **`.pdf` Files**: Skips already-imported files (SHA-256 `ingested_files`). Unlocks password-protected PDFs in memory with the uploaded password. `local_documents.pdf_pages()` extracts layout text with `pypdf` (or optional local Tesseract OCR + `pypdfium2` for scanned pages), splits into 6-row bounded batches (`<= 4,500` chars), calls local **Ollama** (`qwen3:1.7b`, schema-constrained JSON), verifies row counts via `count_row_lines()`, and marks every row `confidence=0`, `requires_human_review=True`. When `ENABLE_STATEMENT_RAG=1`, `api.py` then DLP-redacts, chunks (520 chars), embeds via local `all-minilm` (384-d), and upserts excerpts into `pfa_private.statement_chunks`.
+  - **`.png`, `.jpg`, `.jpeg` Files**: Uses local Tesseract OCR (`LOCAL_OCR_COMMAND`) via `local_documents.image_text()` and structures the receipt text via `local_extraction.request()` into `ReceiptData` (flagged for human review).
+  - **`.xlsx`, `.xls` Files**: `pandas` reads the sheet in 6-row batches (`<= 6,500` chars per batch prompt) through `local_extraction.rows()` and claims `file_hash` atomically inside `save_transactions_batch()`.
+- **Legacy Vertex AI Mode (`APP_RUNTIME=legacy`)**: Sends 2 PDF pages per Gemini 3.5 Flash call (up to 6 parallel calls), receipt images directly to Gemini multimodal, and spreadsheets in one Gemini call.
+- **After extraction**: Narrations pass local **Model Armor regex** + local **DLP regex** (keeping 12-digit UPI/IMPS refs), `date_guard.fix_years()` repairs misread years, `learned_rules` auto-categorize known payees, and `DatabaseManager.save_transactions_batch()` reconciles and persists rows.
 
 ### 3.4. Voice Clarification & Human-In-The-Loop Agent
 - **Path**: `app/voice_agent.py`
 - **Mechanism**:
-  1. Low-confidence transactions (< 85% score) or rows with an unrecognized category are marked with `requires_human_review = true`.
-  2. The endpoint `/transactions/{id}/clarification` constructs a clarification question.
-  3. `/transactions/{id}/clarification-audio` calls Google Cloud Text-to-Speech with the neural voice `en-US-Neural2-F` (MP3, cached in memory per question), with automatic fallback to browser `SpeechSynthesis`.
-  4. The user records or types a clarification (e.g., "This was for office lunch with clients"). Real-time feedback is provided via the browser's Web Speech API.
-  5. The audio is transcribed via Google Cloud Speech-to-Text (`en-US`; fallback to Gemini 3.5 Flash-Lite audio understanding), mapped to a category by the deterministic `CATEGORY_RULES` or Flash-Lite, and saved via `/transactions/{id}/resolve`. The confirmed category also becomes a learned payee rule (DEC-051).
+  1. Flagged transactions (`requires_human_review = true`, including all locally extracted rows and any row with `< 85%` confidence or unknown category) surface in the review queue.
+  2. `/transactions/{id}/clarification` generates the clarification question text.
+  3. `/transactions/{id}/clarification-audio` returns `503` in `APP_RUNTIME=local` (Cloud TTS disabled), causing the frontend modal (`modal.js`) to speak automatically via browser-native `window.speechSynthesis`. *(In legacy cloud mode, calls Cloud TTS `en-US-Neural2-F`.)*
+  4. The user speaks via the browser's native Web Speech API (`SpeechRecognition`) or types a reply; the frontend submits `text_reply` to `POST /transactions/{id}/resolve`.
+  5. `VoiceAgent.resolve_category()` runs deterministic `CATEGORY_RULES` regex first (<1 ms, $0), then falls back to local **Ollama** (`OllamaModel`) in local mode (or Gemini Flash-Lite in legacy mode). Confirmed categories lock the row (`user_locked = TRUE`) and teach a persistent payee rule (`learned_rules`, DEC-051).
 
-### 3.5. Multi-Turn Strategic AI CFO Advisor (Stateless Cloud Run Pattern)
+### 3.5. Multi-Turn Strategic AI CFO Advisor (Local Ollama + Statement RAG / Legacy Stateless Gemini)
 - **Path**: `app/advisor.py`, `POST /insights/chat`, `GET /insights`
-- **Engine**: Gemini on Vertex AI (`vertexai.generative_models.GenerativeModel`, from `google-cloud-aiplatform`). Each message goes to a tier: Flash-Lite for look-up phrasings near the start of a conversation ("what is my balance", "total spend on", ...), Flash for everything else. The Pro tier, chosen for planning words such as "retirement" or "portfolio", also uses `gemini-3.5-flash` by default. No temperature or thinking budget is set (DEC-042).
-- **Stateless Serverless Architecture**:
-  - Because FastAPI runs serverless on Google Cloud Run with zero-scale autoscaling and independent stateless containers, storing conversation state in server RAM or local disk is an anti-pattern.
-  - **Client-Side History Retention**: The SPA frontend (`insights.js`) tracks the chronological array of conversation turns:
-    ```javascript
-    chatHistory = [
-      { role: "user", content: "Can I afford a ₹15,000 trip to Goa?" },
-      { role: "model", content: "Based on your ₹12,400 monthly surplus..." }
-    ];
-    ```
-  - **Stateless Request Model**: On each new turn, the client submits:
-    ```json
-    {
-      "message": "What if I cut dining by 20%?",
-      "history": [
-        {"role": "user", "content": "Can I afford a ₹15,000 trip to Goa?"},
-        {"role": "model", "content": "Based on your ₹12,400 monthly surplus..."}
-      ]
-    }
-    ```
-  - **Vertex AI Session Recreation via `start_chat`**:
-    1. The message is screened (local regex prompt-injection screen; plus the Model Armor API when `MODEL_ARMOR_TEMPLATE` is set) and its PII is replaced with reversible tokens (local regex; plus Sensitive Data Protection when `SDP_ENABLED=1`). A prompt the screen blocks is rejected; the endpoint answers HTTP 500 with the reason.
-    2. FastAPI translates the incoming history into Vertex AI `Content` objects. The last four messages are kept verbatim, and older ones are condensed into a short summary (`_compact_context_history`):
-       ```python
-       role = "model" if msg.get("role") in ("assistant", "model") else "user"
-       vertex_history.append(Content(role=role, parts=[Part.from_text(msg["content"].strip())]))
-       ```
-    3. Ledger context: the advisor calls four MCP tools in-process (`get_financial_summary`, `get_recent_transactions`, `project_savings_capacity`, `calculate_emi_and_shortfall`) and puts their output, after the static persona, into the model's `system_instruction`. Gemini is not given the tools.
-    4. Initiates a chat session:
-       ```python
-       chat = advisor_model.start_chat(history=vertex_history)
-       response = chat.send_message(redacted_msg, generation_config={"top_p": 0.95})
-       ```
-       With `MODEL_ARMOR_TEMPLATE` set, the reply is screened before the PII tokens are restored and `{"reply": ...}` is returned.
-    5. Resilient Fallback: If Vertex AI is unavailable or the call fails, a fixed reply with a topic hint (spending, investing and SIPs, budgets and saving) is returned instead of an error.
+- **Local Mode (`APP_RUNTIME=local`, primary)**:
+  1. Screens the incoming prompt with local **Model Armor regex** and tokenizes PII with local **DLP regex**.
+  2. Extracts any `YYYY-MM` period mentioned in the question (or passed by Jarvis) and calls 4 MCP tools in-process (`get_financial_summary`, `get_recent_transactions`, `project_savings_capacity`, `calculate_emi_and_shortfall`) for verified ledger totals.
+  3. When `ENABLE_STATEMENT_RAG=1`, embeds the redacted query with local `all-minilm` and queries `pfa_private.statement_chunks` (`distance <= 0.68`, `LIMIT 3`) for cited statement excerpts (`[S1]`–`[S3]`), embedded as untrusted quoted JSON in the system prompt.
+  4. Calls loopback-only **Ollama** (`OLLAMA_MODEL`, serialized `_model_slot`, last 2 redacted history turns), restores PII tokens, and appends sanitized `**Retrieved statement excerpts**` citations. Returns a clear offline notice if Ollama is not running.
+- **Legacy Cloud Mode (`APP_RUNTIME=legacy`)**: Uses stateless Vertex AI `start_chat` with 4-turn sliding compaction, keyword tiering (Flash-Lite vs Flash), and opt-in Cloud Model Armor / SDP APIs.
 
 ---
 
@@ -294,6 +248,8 @@ For statement PDFs the file hash is claimed inside the same database transaction
 | `agent_audit_log` | MCP tool calls, A2A delegations and approved rule updates |
 | `agent_registry` | The Agent Cards, with their Google Cloud Agent Registry URNs |
 | `monthly_bank_balances` | Statement-reconciled month start and end balances (DEC-054) |
+| `pfa_private.statement_chunks` | **Statement & Monthly Ledger RAG table** (`pgvector`, default ON in local mode): stores `(document_hash, model, page, ordinal)` PK, `filename` (PDF name for `page >= 1`, `Ledger (YYYY-MM)` for `page = 0`), DLP-redacted 520-char `content`, and `vector(384)` `embedding` (Ollama `all-minilm`). Schema has `REVOKE ALL FROM PUBLIC` + RLS enabled, kept outside Supabase's exposed Data API schemas. |
+| `pfa_private.transaction_embeddings` | **Per-Transaction Vector table** (`pgvector`, DEC-079, `ON DELETE CASCADE` on `transactions(id)`): stores one DLP-redacted, reference-stripped 384-d Ollama `all-minilm` vector per individual transaction with SHA-256 `content_hash` and `verified` flag (`user_locked` or `confidence >= 85` & non-generic). Powers k-NN auto-categorization of incoming transactions, Master Resolver Tier 8b, and per-transaction hybrid Q&A retrieval. |
 
 #### `financial_summary` (Database View)
 ```sql
@@ -313,45 +269,49 @@ Only the legacy Streamlit dashboard (`app/frontend.py`) reads this view. The `ge
 
 ---
 
-## 5. End-to-End Data Flow
+## 5. End-to-End Data Flow (Local Ollama + Statement RAG Mode)
 
 ```mermaid
 sequenceDiagram
     autonumber
-    actor User as User / Browser
-    participant UI as React SPA Client
-    participant API as FastAPI Gateway
-    participant Agent as Import Pipeline & AI Agents
-    participant Vertex as Google Vertex AI
-    participant DB as Supabase PostgreSQL
+    actor User as User / Browser (localhost:8080)
+    participant UI as React SPA (build:local)
+    participant FB as Firebase Spark Auth
+    participant API as Local FastAPI (127.0.0.1:8080)
+    participant Agent as Pipeline, RAG & 5 Agents
+    participant Ollama as Local Ollama (127.0.0.1:11434)
+    participant DB as Hosted Supabase Postgres + pgvector
 
-    User->>UI: Uploads Bank Statement / Receipt / Spreadsheet
-    UI->>API: POST /upload (multipart/form-data, Bearer token)
-    API->>API: Check file type and size, save to a random temp folder
-    API->>Agent: process_file()
-    Agent->>Agent: Compute SHA-256 File Hash (PDF / Excel)
-    Agent->>DB: Check if file_hash exists in ingested_files
-    alt File Already Ingested
-        API-->>UI: Return 200 ("already imported", nothing added)
-    else New File
-        Agent->>Agent: Unlock a password-protected PDF
-        Agent->>Vertex: Gemini 3.5 Flash reads the document (PDF: 2 pages per call)
-        Vertex-->>Agent: JSON rows, validated with Pydantic
-        loop Each Row
-            Agent->>Agent: Screen + tokenise PII in the narration, apply learned rules, flag confidence < 85
-        end
-        Agent->>DB: Batch save: reconcile each row, upsert on row_signature, record file_hash
-        API-->>UI: Return 200 with messages and counts
+    User->>UI: Clicks "Continue with Google" (or demo login)
+    UI->>FB: Firebase Auth Popup (free Spark tier)
+    FB-->>UI: Signed RS256 Firebase ID Token
+    User->>UI: Uploads Bank Statement PDF (optional password)
+    UI->>API: POST /upload (multipart/form-data, Bearer ID token)
+    API->>API: Verify RS256 JWT + allowlist, compute SHA-256, check type/25 MB
+    API->>Agent: process_file() -> pypdf / optional Tesseract OCR
+    Agent->>Ollama: Structured JSON extraction (6-row batches, qwen3:1.7b)
+    Ollama-->>Agent: Validated rows (marked confidence=0, requires_human_review=True)
+    Agent->>Agent: Date guard + Model Armor regex + DLP regex + learned rules
+    Agent->>DB: Batch save: reconcile, upsert on row_signature, claim file_hash
+    opt ENABLE_STATEMENT_RAG=1
+        API->>Agent: statement_rag.index_pdf() -> DLP redact + 520-char chunks
+        Agent->>Ollama: /api/embed (all-minilm, 384-d vectors, batches of 16)
+        Ollama-->>Agent: 384-d embeddings
+        Agent->>DB: Upsert into pfa_private.statement_chunks (RLS-protected)
     end
-    UI->>API: GET /transactions?month=YYYY-MM
-    API->>DB: Query transactions with category joins
-    DB-->>API: Active transaction dataset
-    API-->>UI: Render updated Ledger
-    UI->>API: GET /insights
-    API->>Agent: Advisor calls 4 MCP tools in-process for the ledger context
-    Agent->>Vertex: Gemini 3.5 Flash: persona + ledger context
-    Vertex-->>API: 3 Key Strategic Actionable Recommendations
-    API-->>UI: Render Markdown Advisor Card
+    API-->>UI: 200 OK with row counts & RAG excerpt count
+    User->>UI: Asks AI CFO / Jarvis a question
+    UI->>API: POST /insights/chat or /agents/orchestrator/command
+    API->>Agent: Model Armor regex + DLP redact + 4 MCP SQL tools
+    opt ENABLE_STATEMENT_RAG=1
+        Agent->>Ollama: /api/embed (query)
+        Agent->>DB: Cosine similarity search <= 0.68, LIMIT 3
+        DB-->>Agent: Cited statement excerpts [S1]..[S3]
+    end
+    Agent->>Ollama: /api/chat (verified ledger + untrusted quoted excerpts + last 2 turns)
+    Ollama-->>Agent: Concise grounded answer
+    Agent->>Agent: Restore DLP tokens & append citation labels
+    API-->>UI: 200 OK {reply}
 ```
 
 ---
@@ -380,7 +340,11 @@ Every route needs a Firebase ID token from an allowlisted account except `/healt
 | `GET` | `/budgets` | Category spending limits vs. utilization (All Time multiplies the monthly limits by the months that have expenses) | `month` (optional) | 200 OK |
 | `POST`| `/budgets` | Set or update the budget for a category | JSON (`category`, `monthly_budget`) | 200 OK |
 | `GET` | `/insights` † | Three AI CFO recommendations | None | 200 OK |
-| `POST`| `/insights/chat` † | Multi-turn stateless conversation with the AI CFO advisor | JSON (`message: str`, `history: List[Dict]`) | 200 OK (`{"reply": str}`) |
+| `POST`| `/insights/chat` † | Multi-turn stateless conversation with the AI CFO advisor | JSON (`message: str`, `history: List[Dict]`, optional `month`) | 200 OK (`{"reply": str}`) |
+| `GET` | `/rag/status` | Private Statement & Transaction RAG readiness (`pgvector`, indexed PDFs, ledger months, chunks, per-transaction vectors & verified count) | None | 200 OK |
+| `POST`| `/rag/search` † | Direct semantic search across DLP-redacted statement PDFs, monthly ledger chunks, and individual transaction vectors (local Ollama + pgvector) | JSON (`query`, `limit?`, `max_distance?`, `source_type?`) | 200 OK; 400, 503 |
+| `POST`| `/rag/index-ledger` | Indexes all Supabase transactions into `pfa_private.transaction_embeddings` (per-tx vectors) + `pfa_private.statement_chunks` (`Ledger (YYYY-MM)`) | JSON (`month?`) | 200 OK; 400, 503 |
+| `POST`| `/rag/match-category` | Previews vector k-NN category matching for a description against verified historical transaction vectors | JSON (`description`, `transaction_type?`) | 200 OK; 400 |
 | `GET` | `/eval/benchmark` † | Rule-based autorater over the golden dataset | None | 200 OK |
 | `GET`, `POST` | `/mcp/tools`, `/mcp/execute`, `/mcp/jsonrpc` | MCP tool catalogue, a direct tool call, and JSON-RPC 2.0 (`initialize`, `ping`, `tools/list`, `tools/call`) | JSON | 200 OK |
 | `GET`, `POST` | `/.well-known/agent.json`, `/a2a/agents/{id}/.well-known/agent.json`, `/a2a/agents`, `/a2a/registry`, `/a2a/registry/register`, `/a2a/registry/sync-gcp`, `/a2a/agents/{id}/tasks/send`, `/a2a/delegate` | Agent Cards, the registry, Agent Registry sync and in-process task delegation | JSON | 200 OK |
@@ -397,17 +361,15 @@ Every route needs a Firebase ID token from an allowlisted account except `/healt
 
 ## 7. Security, Resilience & Scalability Architecture
 
-1. **Stateless Multi-Turn Scaling**:
-   - Built specifically for serverless autoscaling on Google Cloud Run. By offloading conversation history retention to the client SPA and re-instantiating Vertex AI `start_chat(history=...)` per turn, any Cloud Run instance can process any user request with zero session affinity requirements.
+1. **Zero-Billing Local-First Runtime (`APP_RUNTIME=local`)**:
+   - FastAPI and the built SPA run on `127.0.0.1:8080` (`scripts/run_local.py`, `proxy_headers=False`), Ollama inference is restricted to loopback HTTP (`127.0.0.1:11434`, cloud tags blocked) and serialized through `_model_slot` for 8 GB laptops, while free Firebase Spark Auth and free hosted Supabase Postgres + `pgvector` provide sign-in and durable storage at $0/month.
 2. **Deterministic Idempotency**:
-   - File-level hashes (`ingested_files.file_hash`) skip a statement or spreadsheet that was already imported, and row-level signatures (`transactions.row_signature`) plus cross-source reconciliation update a row that is already in the ledger instead of adding a copy.
-3. **Connection Resilience**:
-   - Database sessions use connection pooling with pre-ping validation (stale connections are replaced) and explicit session teardown (`finally: db.close()`).
+   - File-level hashes (`ingested_files.file_hash`) skip already-imported PDFs and spreadsheets, and row-level signatures (`transactions.row_signature`) plus cross-source reconciliation update existing ledger rows instead of duplicating them. Statement RAG chunks use a composite primary key `(document_hash, model, page, ordinal)` with `ON CONFLICT DO NOTHING`.
+3. **Connection & TLS Resilience**:
+   - Database sessions use SQLAlchemy pooling with `pool_pre_ping=True`, explicit session teardown (`finally: db.close()`), and TLS verification (`SUPABASE_SSL_ROOT_CERT` supported) in local mode.
 4. **Graceful Degradation**:
-   - The Voice Agent supports a dual-tier architecture: Google Cloud Speech-to-Text acts as the primary recognizer, while Gemini audio understanding and the browser's Web Speech API act as fallbacks if acoustic parsing degrades. The advisor falls back to a fixed reply when Vertex AI is unavailable.
-5. **Decoupled Modern Infrastructure**:
-   - The frontend is served via Firebase Hosting's global CDN edge, while the API runs containerized on Google Cloud Run (two services, one image) with autoscaling to handle burst ingestion loads.
-6. **Container Isolation**:
-   - Packaged with an unprivileged, multi-layer `Dockerfile` on Python 3.12-slim ready for zero-scale autoscaling on Google Cloud Run.
-7. **Sign-in and Environment Isolation**:
-   - Every route except `/health` checks a Firebase ID token against a per-environment allowlist, and each Cloud Run service runs as its own least-privilege service account that can read only its own secrets. A demo backend refuses to start against the personal database.
+   - Clarification and Jarvis voice features fall back cleanly to the browser's native Web Speech API (`SpeechRecognition` + `speechSynthesis`). If Ollama is offline, `FinancialAdvisor._local_chat()` returns a clear local-setup hint; if Statement RAG retrieval fails, the advisor still answers from verified MCP ledger figures and appends a retrieval-unavailable notice.
+5. **Sign-in & Database Isolation**:
+   - Every protected route verifies a Firebase RS256 ID token against `AUTH_ALLOWED_USERS` (or `LOCAL_ACCESS_KEY` when `LOCAL_AUTH_MODE=key`). Every Supabase table—including `pfa_private.statement_chunks`—has RLS enabled and `anon`/`authenticated` privileges revoked.
+6. **Preserved Cloud Portability & Static Portfolio Demo**:
+   - The legacy Cloud Run + Firebase Hosting deployment (`Dockerfile`, `scripts/deploy_backend.sh`) remains intact behind `APP_RUNTIME=legacy`, and `npm run build:recorded` produces a zero-backend static portfolio site for GitHub Pages.
