@@ -42,6 +42,8 @@ export const API_ENDPOINTS = {
   MCP_TOOLS: '/mcp/tools',
   MCP_EXECUTE: '/mcp/execute',
   TELEMETRY_TRACES: '/telemetry/traces',
+  PIPELINE_LATEST: '/pipeline/runs/latest',
+  PIPELINE_RUN: (runId: Id) => `/pipeline/runs/${encodeURIComponent(runId)}`,
 } as const;
 
 /** Default request timeout (AI-backed endpoints pass longer ones). */

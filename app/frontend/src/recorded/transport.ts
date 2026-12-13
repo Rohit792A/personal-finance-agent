@@ -101,6 +101,12 @@ async function answerRead(manifest: RecordedManifest, path: string, query: URLSe
       hint: 'Statement RAG runs in local Ollama mode.',
     });
   }
+  if (path === '/pipeline/runs/latest') {
+    return reply(200, { run: null, recent: [] });
+  }
+  if (/^\/pipeline\/runs\/[^/]+$/.test(path)) {
+    return reply(404, { detail: 'Pipeline run not found.' });
+  }
   const route = recordedRoute(manifest, 'GET', path, query);
   if (route) return replay(route);
   if (/^\/transactions\/\d+\/clarification-audio$/.test(path)) {

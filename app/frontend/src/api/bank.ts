@@ -50,10 +50,10 @@ export async function fetchExportedStatementPdfs(): Promise<unknown> {
  * Unlocks and imports an exported statement. An empty password retries a statement that is
  * already unlocked but wasn't imported (sync_status IMPORT_FAILED / EXPORTED_ONLY).
  */
-export async function unlockExportedStatementPdf(stmtId: Id, password = ''): Promise<unknown> {
+export async function unlockExportedStatementPdf(stmtId: Id, password = '', runId = ''): Promise<unknown> {
   return apiClient(API_ENDPOINTS.GMAIL_STATEMENT_UNLOCK(stmtId), {
     method: 'POST',
-    body: { password },
+    body: { password, run_id: runId },
     timeout: IMPORT_TIMEOUT_MS,
   });
 }

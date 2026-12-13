@@ -1017,7 +1017,7 @@ class GmailBankSyncService:
             logger.error(f"Failed to list exported statements: {e}")
             return {"export_directory": statement_store.describe_root(), "total_pdfs": 0, "months": [], "statements": []}
 
-    def unlock_and_sync_statement(self, stmt_id: int, password: str = "") -> Dict[str, Any]:
+    def unlock_and_sync_statement(self, stmt_id: int, password: str = "", run_id: str = "") -> Dict[str, Any]:
         """Unlocks a password-protected exported bank statement PDF and imports & reconciles its transactions.
 
         Also retries a statement whose import failed or never ran (DEC-060): once unlocked, the stored
@@ -1045,39 +1045,71 @@ class GmailBankSyncService:
             raise ValueError(f"The exported statement file is missing from storage ({row[1]}).")
 
         from main import process_file
+        import pipeline_tracker
 
         # Work on a local copy; the unlocked PDF replaces the stored one (as before), so later
         # downloads and re-imports don't need the password again.
-        with statement_store.local_copy(location) as local_path:
-            was_enc, unlocked = self._check_and_unlock_pdf(local_path, password)
-            if was_enc and not unlocked:
-                if not (password or "").strip():
-                    raise ValueError("This statement is password-protected. Enter its PDF password to import it.")
-                raise ValueError("Incorrect PDF password for this bank statement. Please check your bank's PDF password format.")
-            if was_enc:
-                statement_store.replace(location, local_path)
+        with pipeline_tracker.track_run(file_name=row[1], source="bank_sync", run_id=run_id) as tracked_id:
+            pipeline_tracker.update_stage("unlock_scan", "running", detail=f"Opening & decrypting {row[1]}...")
+            with statement_store.local_copy(location) as local_path:
+                was_enc, unlocked = self._check_and_unlock_pdf(local_path, password)
+                if was_enc and not unlocked:
+                    if not (password or "").strip():
+                        raise ValueError("This statement is password-protected. Enter its PDF password to import it.")
+                    raise ValueError("Incorrect PDF password for this bank statement. Please check your bank's PDF password format.")
+                if was_enc:
+                    statement_store.replace(location, local_path)
+                    pipeline_tracker.update_stage("unlock_scan", "running", detail="PDF unlocked; running extraction...")
 
-            try:
-                res = process_file(local_path)
-            except Exception:
-                self._mark_statement_status(stmt_id, "IMPORT_FAILED")
-                raise
-
-            if config.ENABLE_STATEMENT_RAG:
                 try:
-                    import statement_rag
+                    res = process_file(local_path)
+                except Exception:
+                    self._mark_statement_status(stmt_id, "IMPORT_FAILED")
+                    raise
 
-                    if str(local_path).lower().endswith(".pdf"):
-                        pdf_path = Path(local_path)
-                        statement_rag.initialize(self.db.pool)
-                        statement_rag.index_pdf(
-                            self.db.pool, pdf_path, hashlib.sha256(pdf_path.read_bytes()).hexdigest()
+                pdf_chunks = 0
+                tx_vecs = 0
+                if config.ENABLE_STATEMENT_RAG:
+                    try:
+                        import statement_rag
+
+                        pipeline_tracker.update_stage(
+                            "ledger_and_rag_sync",
+                            "running",
+                            detail="Indexing PDF excerpts and syncing per-transaction RAG vectors...",
                         )
-                    saved_stmt_ids = res.get("saved_ids", []) if isinstance(res, dict) else []
-                    if saved_stmt_ids:
-                        statement_rag.sync_after_mutation(self.db.pool, transaction_ids=saved_stmt_ids)
-                except Exception as rag_err:
-                    logger.debug("Unlocked statement RAG sync skipped (%s).", type(rag_err).__name__)
+                        if str(local_path).lower().endswith(".pdf"):
+                            pdf_path = Path(local_path)
+                            statement_rag.initialize(self.db.pool)
+                            pdf_chunks = int(statement_rag.index_pdf(
+                                self.db.pool, pdf_path, hashlib.sha256(pdf_path.read_bytes()).hexdigest()
+                            ) or 0)
+                        saved_stmt_ids = res.get("saved_ids", []) if isinstance(res, dict) else []
+                        if saved_stmt_ids:
+                            sync_res = statement_rag.sync_after_mutation(self.db.pool, transaction_ids=saved_stmt_ids)
+                            tx_vecs = int(sync_res.get("transactions_indexed", 0) or 0)
+                    except Exception as rag_err:
+                        logger.debug("Unlocked statement RAG sync skipped (%s).", type(rag_err).__name__)
+                pipeline_tracker.update_run_meta(
+                    summary_updates={"pdf_chunks_indexed": pdf_chunks, "tx_vectors_synced": tx_vecs}
+                )
+                summary_inner = res.get("summary") if isinstance(res, dict) else None
+                added_cnt = int(summary_inner.get("added", 0)) if summary_inner else 0
+                already_cnt = int(summary_inner.get("already", 0)) if summary_inner else 0
+                pipeline_tracker.update_stage(
+                    "ledger_and_rag_sync",
+                    "done",
+                    detail=(
+                        f"Saved {added_cnt} new · {already_cnt} already in ledger · "
+                        f"{pdf_chunks} PDF chunk(s) & {tx_vecs} tx vector(s) synced."
+                    ),
+                    metrics={
+                        "added": added_cnt,
+                        "already_in_ledger": already_cnt,
+                        "pdf_chunks": pdf_chunks,
+                        "tx_vectors": tx_vecs,
+                    },
+                )
 
         summary = res.get("summary") if isinstance(res, dict) else None
         messages = list(res.get("messages") or []) if isinstance(res, dict) else []
@@ -1120,6 +1152,7 @@ class GmailBankSyncService:
             "already_in_ledger": int(summary.get("already", 0)) if summary else 0,
             "message": message,
             "notifications": messages,
+            "pipeline": pipeline_tracker.get_run(tracked_id),
         }
 
     def _mark_statement_status(self, stmt_id: int, status: str) -> None:

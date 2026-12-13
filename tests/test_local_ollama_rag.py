@@ -1452,6 +1452,62 @@ def test_rag_guided_ollama_categorization_preserves_vector_matches_and_degrades_
     assert tx_offline.category == "Other"
 
 
+def test_realtime_pipeline_tracker_and_rest_endpoints(local_runtime_env):
+    import pipeline_tracker
+
+    pipeline_tracker.clear_runs()
+    client = TestClient(api.app, raise_server_exceptions=False)
+    headers = {"Authorization": f"Bearer {_firebase_jwt()}"}
+
+    # Empty state initially
+    r_empty = client.get("/pipeline/runs/latest", headers=headers)
+    assert r_empty.status_code == 200
+    assert r_empty.json()["run"] is None
+    assert client.get("/pipeline/runs/unknown_run_id", headers=headers).status_code == 404
+
+    # Track a full synthetic Kotak run through ContextVar
+    with pipeline_tracker.track_run(file_name="Kotak_2026-11.pdf", source="bank_sync", run_id="run_kotak_nov") as rid:
+        assert rid == "run_kotak_nov"
+        pipeline_tracker.update_stage("unlock_scan", "done", detail="6 pages scanned", metrics={"pages": 6, "skipped": 4})
+        pipeline_tracker.update_run_meta(
+            parser_mode="deterministic",
+            summary_updates={"rows_extracted": 51, "balance_checks_passed": 51, "balance_checks_total": 51, "added": 40},
+        )
+        pipeline_tracker.update_stage(
+            "table_parse", "done", detail="51/51 balance verified", metrics={"rows": 51, "llm_calls": 0}
+        )
+        # While still running, GET /pipeline/runs/{rid} reports live running status
+        r_live = client.get(f"/pipeline/runs/{rid}", headers=headers)
+        assert r_live.status_code == 200
+        assert r_live.json()["run"]["status"] == "running"
+        assert r_live.json()["run"]["parser_mode"] == "deterministic"
+
+    # After exiting context manager, run is completed and visible on /latest
+    r_done = client.get("/pipeline/runs/latest", headers=headers)
+    assert r_done.status_code == 200
+    run = r_done.json()["run"]
+    assert run["run_id"] == "run_kotak_nov"
+    assert run["status"] == "completed"
+    assert run["summary"]["rows_extracted"] == 51
+    assert len(run["stages"]) == 7
+    assert run["stages"][1]["metrics"]["llm_calls"] == 0
+    assert len(r_done.json()["recent"]) == 1
+
+    # Failed run marks the active stage as error and preserves error message
+    with pytest.raises(RuntimeError, match="Wrong password"):
+        with pipeline_tracker.track_run(file_name="Locked.pdf", source="upload", run_id="run_err_1"):
+            pipeline_tracker.update_stage("unlock_scan", "running", detail="Decrypting...")
+            raise RuntimeError("Wrong password")
+    r_err = client.get("/pipeline/runs/run_err_1", headers=headers)
+    assert r_err.status_code == 200
+    err_run = r_err.json()["run"]
+    assert err_run["status"] == "failed"
+    assert "Wrong password" in err_run["error"]
+    assert err_run["stages"][0]["status"] == "error"
+    pipeline_tracker.clear_runs()
+
+
+
 
 
 

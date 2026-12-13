@@ -363,36 +363,88 @@ class StatementExtractor:
             format_compact_batch,
             parse_statement_pages,
         )
+        import pipeline_tracker
 
         if pdf_needs_password(pdf_bytes):
             raise PasswordRequiredError(LOCKED_PDF_MESSAGE)
 
+        pipeline_tracker.update_stage("unlock_scan", "running", detail="Scanning PDF pages and text layout...")
         pages = list(pdf_pages(pdf_bytes))
         self.pages_read = len(pages)
         if not pages:
             raise ExtractionError("The local reader found no readable pages in the statement.")
 
         # 1. Deterministic columnar table parser + running-balance verification (Kotak, SBI, HDFC, etc.).
+        pipeline_tracker.update_stage(
+            "table_parse",
+            "running",
+            detail=f"Analyzing {len(pages)} page(s) with deterministic columnar parser...",
+        )
         det = parse_statement_pages(pages)
+        pipeline_tracker.update_stage(
+            "unlock_scan",
+            "done",
+            detail=(
+                f"Scanned {len(pages)} page(s) · {det.pages_parsed + len(det.unparsed_pages)} transaction page(s), "
+                f"{det.pages_skipped} cover/disclaimer page(s) skipped"
+            ),
+            metrics={"pages": len(pages), "skipped": det.pages_skipped},
+        )
+        pipeline_tracker.update_run_meta(
+            summary_updates={
+                "pages_total": len(pages),
+                "pages_parsed": det.pages_parsed,
+                "pages_skipped": det.pages_skipped,
+                "balance_checks_passed": det.balance_checks_passed,
+                "balance_checks_total": det.balance_checks_total,
+            }
+        )
         if det.rows and not det.unparsed_pages:
             logger.info(
                 "Local deterministic parser extracted %d rows across %d page(s) (%d skipped; %d/%d balance checks).",
                 len(det.rows), det.pages_parsed, det.pages_skipped,
                 det.balance_checks_passed, det.balance_checks_total,
             )
+            pipeline_tracker.update_run_meta(
+                parser_mode="deterministic",
+                summary_updates={"rows_extracted": len(det.rows)},
+            )
+            pipeline_tracker.update_stage(
+                "table_parse",
+                "done",
+                detail=(
+                    f"Extracted {len(det.rows)} rows deterministically "
+                    f"({det.balance_checks_passed}/{det.balance_checks_total} running-balance checks verified, 0 LLM calls)"
+                ),
+                metrics={
+                    "rows": len(det.rows),
+                    "balance_verified": f"{det.balance_checks_passed}/{det.balance_checks_total}",
+                    "llm_calls": 0,
+                },
+            )
             return det.rows
 
         # 2. Hybrid / Fallback path: merge deterministically parsed pages with compact Ollama batches
         #    for any page whose layout could not be verified deterministically, preserving page order.
+        mode = "hybrid_fallback" if det.rows else "ollama_fallback"
+        pipeline_tracker.update_run_meta(parser_mode=mode)
         fallback_by_page = {}
+        fallback_calls = 0
         pages_to_fallback = det.unparsed_pages if (det.rows or det.unparsed_pages) else pages
         for page_num, content in pages_to_fallback:
             header_hint, compact_rows = extract_normalized_row_groups(content)
             if compact_rows:
                 page_rows = []
+                total_batches = (len(compact_rows) + 3) // 4
                 # Smaller batches (4 compact single-line rows) with recursive halving down to 1 row
-                for start in range(0, len(compact_rows), 4):
+                for b_idx, start in enumerate(range(0, len(compact_rows), 4), 1):
                     slice_rows = compact_rows[start:start + 4]
+                    pipeline_tracker.update_stage(
+                        "table_parse",
+                        "running",
+                        detail=f"Fallback Ollama reading page {page_num} batch {b_idx}/{total_batches} ({len(slice_rows)} compact rows)...",
+                    )
+                    fallback_calls += 1
                     page_rows.extend(
                         self._read_local_batch_with_split(header_hint, slice_rows, filename, page_num)
                     )
@@ -417,7 +469,13 @@ class StatementExtractor:
                 if buf:
                     chunks.append("\n".join(buf))
                 page_rows = []
-                for chunk in chunks:
+                for c_idx, chunk in enumerate(chunks, 1):
+                    pipeline_tracker.update_stage(
+                        "table_parse",
+                        "running",
+                        detail=f"Fallback Ollama reading page {page_num} chunk {c_idx}/{len(chunks)}...",
+                    )
+                    fallback_calls += 1
                     page_rows.extend(self._ask_local_chunk(chunk, filename, expected=0))
                 if page_rows:
                     fallback_by_page[page_num] = page_rows
@@ -431,6 +489,21 @@ class StatementExtractor:
 
         if not transactions:
             raise ExtractionError("The local reader found no transactions in the statement.")
+        pipeline_tracker.update_run_meta(summary_updates={"rows_extracted": len(transactions)})
+        pipeline_tracker.update_stage(
+            "table_parse",
+            "done",
+            detail=(
+                f"Extracted {len(transactions)} rows ({len(det.rows)} deterministic + "
+                f"{len(transactions) - len(det.rows)} via compact Ollama fallback)"
+            ),
+            metrics={
+                "rows": len(transactions),
+                "deterministic": len(det.rows),
+                "fallback_rows": len(transactions) - len(det.rows),
+                "fallback_batches": fallback_calls,
+            },
+        )
         return transactions
 
     def _ask_local_chunk(self, body: str, filename: str, *, expected: int):

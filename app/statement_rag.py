@@ -1071,11 +1071,21 @@ def suggest_categories_with_rules_and_ollama(
 
     try:
         from ollama_model import OllamaModel
+        import pipeline_tracker
         from telemetry.tracer import model_call_span
 
         model = OllamaModel()
-        for start in range(0, len(unresolved), 6):
+        total_batches = (len(unresolved) + 5) // 6
+        for b_num, start in enumerate(range(0, len(unresolved), 6), 1):
             batch = unresolved[start:start + 6]
+            pipeline_tracker.update_stage(
+                "rules_and_rag_ollama",
+                "running",
+                detail=(
+                    f"Matched {stats['rule_suggested']} via regex; classifying {len(unresolved)} unknown merchant(s) "
+                    f"with RAG-guided {config.OLLAMA_MODEL} (batch {b_num}/{total_batches})..."
+                ),
+            )
             hints = _collect_rag_few_shot_hints(pool, batch, max_hints=6)
             hint_block = (
                 "Similar verified ledger history (RAG examples):\n" + "\n".join(f"- {h}" for h in hints) + "\n\n"

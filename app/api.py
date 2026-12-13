@@ -348,12 +348,15 @@ def serve_root():
 
 
 @app.post("/upload")
-async def upload_document(file: UploadFile = File(...), password: str = Form("")):
+async def upload_document(file: UploadFile = File(...), password: str = Form(""), run_id: str = Form("")):
     """
     Endpoint to upload a Receipt, PDF bank statement, or Excel file.
     Executes AI extraction, records transactions, and returns detailed confirmation.
     `password` (optional) opens a password-protected PDF; it is used in memory only (DEC-060).
+    `run_id` (optional) links live stage progress to `GET /pipeline/runs/{run_id}` (DEC-082).
     """
+    import pipeline_tracker
+
     safe_name = _safe_upload_name(file.filename)
     ext = os.path.splitext(safe_name)[1].lower()
     if ext not in ALLOWED_UPLOAD_EXTENSIONS:
@@ -382,93 +385,146 @@ async def upload_document(file: UploadFile = File(...), password: str = Form("")
         db.close()
 
     try:
-        # Save uploaded file temporarily, enforcing the size limit while copying
-        written = 0
-        with open(file_path, "wb") as buffer:
-            while chunk := file.file.read(1024 * 1024):
-                written += len(chunk)
-                if written > MAX_UPLOAD_BYTES:
-                    raise HTTPException(status_code=413, detail="File is too large (maximum 25 MB).")
-                buffer.write(chunk)
+        with pipeline_tracker.track_run(file_name=safe_name, source="upload", run_id=run_id) as tracked_id:
+            # Save uploaded file temporarily, enforcing the size limit while copying
+            written = 0
+            with open(file_path, "wb") as buffer:
+                while chunk := file.file.read(1024 * 1024):
+                    written += len(chunk)
+                    if written > MAX_UPLOAD_BYTES:
+                        raise HTTPException(status_code=413, detail="File is too large (maximum 25 MB).")
+                    buffer.write(chunk)
 
-        digest = None
-        if config.ENABLE_STATEMENT_RAG and ext == ".pdf":
-            with open(file_path, "rb") as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            digest = None
+            if config.ENABLE_STATEMENT_RAG and ext == ".pdf":
+                with open(file_path, "rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
 
-        # Execute extraction workflow in a background worker thread
-        result = await asyncio.to_thread(process_file, file_path, password)
+            # Execute extraction workflow in a background worker thread (inherits active ContextVar)
+            result = await asyncio.to_thread(process_file, file_path, password)
 
-        # Check count after ingestion
-        count_after = count_before
-        db_after = DatabaseManager()
-        try:
-            with db_after.pool.connect() as conn:
-                row = conn.execute(sqlalchemy.text("SELECT count(*) FROM transactions")).fetchone()
-                count_after = row[0] if row else count_before
-        except Exception:
-            pass
-        finally:
-            db_after.close()
-
-        new_count = max(0, count_after - count_before)
-
-        notifications = [
-            f"File '{safe_name}' successfully uploaded and verified.",
-            f"AI document parser completed extraction ({new_count} new entries recorded).",
-            "Financial ledger and category summaries updated."
-        ]
-        if isinstance(result, dict) and result.get("messages"):
-            notifications = result["messages"] + [n for n in notifications if n not in result["messages"]]
-
-        saved_ids = result.get("saved_ids", []) if isinstance(result, dict) else []
-
-        if digest:
-            from main import _unlock_for_reading
-            from statement_rag import index_pdf, initialize
-
-            def index_upload():
-                _unlock_for_reading(file_path, password)
-                database = DatabaseManager()
-                try:
-                    initialize(database.pool)
-                    return index_pdf(database.pool, Path(file_path), digest)
-                finally:
-                    database.close()
-
+            # Check count after ingestion
+            count_after = count_before
+            db_after = DatabaseManager()
             try:
-                indexed = await asyncio.to_thread(index_upload)
-                if indexed:
-                    notifications.append(f"Indexed {indexed} statement excerpts for AI CFO search.")
-            except Exception as error:
-                logger.warning("Could not index uploaded statement (%s).", type(error).__name__)
-                notifications.append("Ledger import succeeded. Statement search indexing failed. Re-upload to retry indexing.")
+                with db_after.pool.connect() as conn:
+                    row = conn.execute(sqlalchemy.text("SELECT count(*) FROM transactions")).fetchone()
+                    count_after = row[0] if row else count_before
+            except Exception:
+                pass
+            finally:
+                db_after.close()
 
-        if config.ENABLE_STATEMENT_RAG and saved_ids:
-            from statement_rag import sync_after_mutation
+            new_count = max(0, count_after - count_before)
 
-            def sync_uploaded_vectors():
-                database = DatabaseManager()
+            notifications = [
+                f"File '{safe_name}' successfully uploaded and verified.",
+                f"AI document parser completed extraction ({new_count} new entries recorded).",
+                "Financial ledger and category summaries updated."
+            ]
+            if isinstance(result, dict) and result.get("messages"):
+                notifications = result["messages"] + [n for n in notifications if n not in result["messages"]]
+
+            saved_ids = result.get("saved_ids", []) if isinstance(result, dict) else []
+            pdf_chunks = 0
+            tx_vecs = 0
+
+            if digest:
+                from main import _unlock_for_reading
+                from statement_rag import index_pdf, initialize
+
+                def index_upload():
+                    _unlock_for_reading(file_path, password)
+                    database = DatabaseManager()
+                    try:
+                        initialize(database.pool)
+                        return index_pdf(database.pool, Path(file_path), digest)
+                    finally:
+                        database.close()
+
                 try:
-                    return sync_after_mutation(database.pool, transaction_ids=saved_ids)
-                finally:
-                    database.close()
-
-            try:
-                sync_res = await asyncio.to_thread(sync_uploaded_vectors)
-                if sync_res.get("transactions_indexed", 0) > 0:
-                    notifications.append(
-                        f"Synced {sync_res['transactions_indexed']} transaction vector(s) to the RAG index."
+                    pipeline_tracker.update_stage(
+                        "ledger_and_rag_sync",
+                        "running",
+                        detail="Indexing PDF statement chunks into pgvector...",
                     )
-            except Exception as error:
-                logger.debug("Uploaded transaction vector sync skipped (%s).", type(error).__name__)
+                    indexed = await asyncio.to_thread(index_upload)
+                    pdf_chunks = int(indexed or 0)
+                    if indexed:
+                        notifications.append(f"Indexed {indexed} statement excerpts for AI CFO search.")
+                except Exception as error:
+                    logger.warning("Could not index uploaded statement (%s).", type(error).__name__)
+                    notifications.append("Ledger import succeeded. Statement search indexing failed. Re-upload to retry indexing.")
+
+            if config.ENABLE_STATEMENT_RAG and saved_ids:
+                from statement_rag import sync_after_mutation
+
+                def sync_uploaded_vectors():
+                    database = DatabaseManager()
+                    try:
+                        return sync_after_mutation(database.pool, transaction_ids=saved_ids)
+                    finally:
+                        database.close()
+
+                try:
+                    pipeline_tracker.update_stage(
+                        "ledger_and_rag_sync",
+                        "running",
+                        detail=f"Syncing {len(saved_ids)} transaction vector(s) into pfa_private.transaction_embeddings...",
+                    )
+                    sync_res = await asyncio.to_thread(sync_uploaded_vectors)
+                    tx_vecs = int(sync_res.get("transactions_indexed", 0) or 0)
+                    if tx_vecs > 0:
+                        notifications.append(
+                            f"Synced {tx_vecs} transaction vector(s) to the RAG index."
+                        )
+                except Exception as error:
+                    logger.debug("Uploaded transaction vector sync skipped (%s).", type(error).__name__)
+
+            if ext == ".pdf":
+                summary_inner = result.get("summary") if isinstance(result, dict) else None
+                added_cnt = int(summary_inner.get("added", new_count)) if summary_inner else new_count
+                already_cnt = int(summary_inner.get("already", 0)) if summary_inner else 0
+                pipeline_tracker.update_run_meta(
+                    summary_updates={"pdf_chunks_indexed": pdf_chunks, "tx_vectors_synced": tx_vecs}
+                )
+                pipeline_tracker.update_stage(
+                    "ledger_and_rag_sync",
+                    "done",
+                    detail=(
+                        f"Saved {added_cnt} new · {already_cnt} already in ledger · "
+                        f"{pdf_chunks} PDF chunk(s) & {tx_vecs} tx vector(s) synced."
+                    ),
+                    metrics={
+                        "added": added_cnt,
+                        "already_in_ledger": already_cnt,
+                        "pdf_chunks": pdf_chunks,
+                        "tx_vectors": tx_vecs,
+                    },
+                )
+            else:
+                pipeline_tracker.update_run_meta(
+                    parser_mode="document_importer",
+                    summary_updates={"rows_extracted": new_count, "added": new_count, "tx_vectors_synced": tx_vecs},
+                )
+                pipeline_tracker.update_stage("unlock_scan", "done", detail=f"Routed {ext} document to importer.")
+                pipeline_tracker.update_stage("table_parse", "done", detail=f"Parsed document ({new_count} new transaction(s)).", metrics={"rows": new_count})
+                for sid in ("guardrails", "bank_and_learned_rules", "vector_rag_knn", "rules_and_rag_ollama"):
+                    pipeline_tracker.update_stage(sid, "done", detail="Processed inside document importer.")
+                pipeline_tracker.update_stage(
+                    "ledger_and_rag_sync",
+                    "done",
+                    detail=f"Saved {new_count} new transaction(s) · {tx_vecs} tx vector(s) synced.",
+                    metrics={"added": new_count, "tx_vectors": tx_vecs},
+                )
 
         return {
             "status": "success",
             "message": f"Successfully processed '{safe_name}'",
             "new_transactions": new_count,
             "total_transactions": count_after,
-            "notifications": notifications
+            "notifications": notifications,
+            "pipeline": pipeline_tracker.get_run(tracked_id),
         }
 
     except HTTPException:
@@ -2139,6 +2195,7 @@ async def trigger_gmail_sync(payload: GmailSyncRequest = GmailSyncRequest()):
 class UnlockStatementRequest(BaseModel):
     # Empty retries a statement that is already unlocked but wasn't imported (DEC-060).
     password: str = Field("", description="Password to unlock the bank statement PDF (empty to retry an unlocked one)")
+    run_id: str = Field("", description="Optional client run_id for real-time pipeline polling")
 
 
 @app.get("/api/gmail/statements", dependencies=[Depends(require_gmail_enabled)])
@@ -2187,7 +2244,7 @@ async def unlock_exported_statement_pdf(stmt_id: int, payload: UnlockStatementRe
     """Unlocks an encrypted bank statement PDF (or retries a failed import) and imports/reconciles its transactions."""
     try:
         service = GmailBankSyncService()
-        return await asyncio.to_thread(service.unlock_and_sync_statement, stmt_id, payload.password)
+        return await asyncio.to_thread(service.unlock_and_sync_statement, stmt_id, payload.password, payload.run_id)
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
@@ -2610,6 +2667,28 @@ def get_opentelemetry_traces(limit: int = Query(20, ge=1, le=100)):
         "weakest_step": find_weakest_step(),
         "traces": get_recent_traces(limit=limit),
     }
+
+
+@app.get("/pipeline/runs/latest")
+def get_latest_pipeline_run():
+    """Returns the most recent ingestion pipeline logical run state and recent summaries (DEC-082)."""
+    import pipeline_tracker
+
+    return {
+        "run": pipeline_tracker.get_latest_run(),
+        "recent": pipeline_tracker.list_recent_runs(limit=5),
+    }
+
+
+@app.get("/pipeline/runs/{run_id}")
+def get_pipeline_run(run_id: str):
+    """Returns live stage-by-stage state for an active or recently completed ingestion run (DEC-082)."""
+    import pipeline_tracker
+
+    run = pipeline_tracker.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Pipeline run not found.")
+    return {"run": run}
 
 
 

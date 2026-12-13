@@ -4,6 +4,7 @@
  */
 
 import { uploadDocument, getTransactions } from '../api/index.ts';
+import { createPipelineMonitor } from './pipelineView.js';
 import { toast } from './toast.js';
 
 /**
@@ -100,19 +101,8 @@ export function initUploadComponent(container, { onUploadSuccess } = {}) {
         />
       </div>
 
-      <!-- AI Agent Progress Bar State -->
-      <div id="upload-progress-box" class="hidden mt-3 p-3.5 rounded-xl bg-indigo-950/30 border border-indigo-500/30 space-y-2">
-        <div class="flex items-center justify-between text-xs">
-          <span class="font-semibold text-indigo-300 flex items-center gap-2">
-            <span class="w-2 h-2 rounded-full bg-indigo-400 animate-ping"></span>
-            <span id="upload-progress-stage">AI Agents processing document...</span>
-          </span>
-          <span class="text-[11px] font-mono tabular-nums text-indigo-400">Gemini 2.5 Flash</span>
-        </div>
-        <div class="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
-          <div class="h-full bg-gradient-to-r from-indigo-500 via-violet-500 to-emerald-400 rounded-full animate-pulse w-4/5"></div>
-        </div>
-      </div>
+      <!-- Real-Time Logical Ingestion Pipeline View (DEC-082) -->
+      <div id="upload-pipeline-host" class="mt-4"></div>
 
       <!-- Action Bar -->
       <div class="mt-4 flex items-center justify-between">
@@ -148,9 +138,10 @@ export function initUploadComponent(container, { onUploadSuccess } = {}) {
   const uploadBtnSpinner = container.querySelector('#upload-btn-spinner');
   const uploadBtnText = container.querySelector('#upload-btn-text');
   const statusHint = container.querySelector('#upload-status-hint');
-  const progressBox = container.querySelector('#upload-progress-box');
+  const pipelineHost = container.querySelector('#upload-pipeline-host');
   const passwordRow = container.querySelector('#pdf-password-row');
   const passwordInput = container.querySelector('#pdf-password-input');
+  const pipelineMonitor = createPipelineMonitor(pipelineHost, { defaultExpanded: true, autoLoadLatest: true });
 
   let selectedFile = null;
   let isUploading = false;
@@ -189,15 +180,13 @@ export function initUploadComponent(container, { onUploadSuccess } = {}) {
     if (loading) {
       uploadBtnIcon.classList.add('hidden');
       uploadBtnSpinner.classList.remove('hidden');
-      uploadBtnText.textContent = 'AI Processing...';
-      if (progressBox) progressBox.classList.remove('hidden');
-      statusHint.textContent = 'AI Agents processing document...';
+      uploadBtnText.textContent = 'Processing...';
+      statusHint.textContent = 'Running decoupled parse & RAG pipeline...';
       statusHint.className = 'text-xs text-amber-400 animate-pulse font-medium';
     } else {
       uploadBtnIcon.classList.remove('hidden');
       uploadBtnSpinner.classList.add('hidden');
       uploadBtnText.textContent = 'Upload Document';
-      if (progressBox) progressBox.classList.add('hidden');
     }
   }
 
@@ -253,6 +242,8 @@ export function initUploadComponent(container, { onUploadSuccess } = {}) {
 
     // Ledger size before this upload, so the fallback below can tell whether rows were really added.
     let baselineCount = null;
+    const currentFile = selectedFile;
+    const runId = pipelineMonitor.startTracking(currentFile.name, 'upload');
 
     try {
       setUploading(true);
@@ -261,7 +252,8 @@ export function initUploadComponent(container, { onUploadSuccess } = {}) {
         .then((items) => items.length)
         .catch(() => null);
 
-      const response = await uploadDocument(selectedFile, isPdf(selectedFile) ? passwordInput.value : '');
+      const response = await uploadDocument(currentFile, isPdf(currentFile) ? passwordInput.value : '', runId);
+      await pipelineMonitor.finishTracking(response.pipeline || null);
 
       // Render notifications array from the JSON response as user-friendly toast alerts
       if (Array.isArray(response.notifications) && response.notifications.length > 0) {
@@ -279,6 +271,7 @@ export function initUploadComponent(container, { onUploadSuccess } = {}) {
       }
     } catch (error) {
       console.warn('[Upload] Upload response error or timeout:', error);
+      await pipelineMonitor.failTracking(error.message || 'Upload failed');
       // A 4xx answer (e.g. a password-protected PDF) is final: say why right away instead of
       // polling the ledger. 408 is the client timeout, handled below.
       if (error.status >= 400 && error.status < 500 && error.status !== 408) {

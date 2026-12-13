@@ -242,6 +242,8 @@ The ledger's tools are served by `LedgerMCPServer` ([`app/mcp/ledger_server.py`]
 | --- | --- | --- |
 | `GET` | `/eval/benchmark` | Runs the evaluation suite in [`app/eval/`](../app/eval) (rule-based checks over a golden dataset) and returns its report. Counts against `eval`; `500` if the suite fails. |
 | `GET` | `/telemetry/traces` | Recent agent workflow traces and the weakest step across them (failed steps first, then the slowest): `{weakest_step, traces}`. `limit` is 1 to 100 (default 20). |
+| `GET` | `/pipeline/runs/latest` | Most recent ingestion pipeline logical run state and up to 5 recent summaries: `{run, recent}`. Powers the Real-Time Logical Pipeline view on Upload and Bank Sync. |
+| `GET` | `/pipeline/runs/{run_id}` | Live stage-by-stage state (`unlock_scan`, `table_parse`, `guardrails`, `bank_and_learned_rules`, `vector_rag_knn`, `rules_and_rag_ollama`, `ledger_and_rag_sync`), timings, parser strategy, and counters for an active or completed import (`404` if unknown). |
 
 ### Internal routes (Cloud Scheduler only)
 

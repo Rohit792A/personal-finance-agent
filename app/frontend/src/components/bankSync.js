@@ -12,9 +12,12 @@ import {
   downloadStatementPdf,
 } from '../api/index.ts';
 import { escapeHtml } from '../utils/dom.js';
+import { createPipelineMonitor } from './pipelineView.js';
 import { toast } from './toast.js';
 
 export function initBankSyncComponent(container, { onSyncSuccess } = {}) {
+  const pipelineHost = document.createElement('div');
+  const pipelineMonitor = createPipelineMonitor(pipelineHost, { defaultExpanded: true, autoLoadLatest: true });
   let exportedStatements = { export_directory: '', total_pdfs: 0, months: [], statements: [] };
   let gmailSettings = {
     configured: false,
@@ -322,6 +325,9 @@ export function initBankSyncComponent(container, { onSyncSuccess } = {}) {
             </div>
           </div>
 
+          <!-- Real-Time Logical Statement Ingestion Pipeline (DEC-082) -->
+          <div id="bank-sync-pipeline-slot" class="mb-4"></div>
+
           ${
             !exportedStatements.months || exportedStatements.months.length === 0
               ? `
@@ -565,6 +571,12 @@ export function initBankSyncComponent(container, { onSyncSuccess } = {}) {
       });
     }
 
+    // Re-attach the persistent live pipeline monitor without losing polling state or animations
+    const pipelineSlot = container.querySelector('#bank-sync-pipeline-slot');
+    if (pipelineSlot) {
+      pipelineSlot.appendChild(pipelineHost);
+    }
+
     // Unlock & Sync exported PDF buttons (and "Retry import" for unlocked statements that weren't imported)
     const unlockBtns = container.querySelectorAll('.btn-unlock-pdf');
     unlockBtns.forEach((btn) => {
@@ -577,11 +589,17 @@ export function initBankSyncComponent(container, { onSyncSuccess } = {}) {
           toast.show('Please enter the PDF password to unlock this statement', 'warning');
           return;
         }
+        const stmtRecord = (exportedStatements.statements || []).find((s) => Number(s.id) === Number(stmtId));
+        const runId = pipelineMonitor.startTracking(
+          (stmtRecord && stmtRecord.file_name) || `Statement #${stmtId}`,
+          'bank_sync',
+        );
         unlockingStmtId = stmtId;
         render();
-        toast.show('Reading the statement with AI. Long statements can take a few minutes; keep this page open.', 'info', 8000);
+        toast.show('Reading the statement — watch live stage progress in the Logical Pipeline panel above.', 'info', 6000);
         try {
-          const res = await unlockExportedStatementPdf(stmtId, pw);
+          const res = await unlockExportedStatementPdf(stmtId, pw, runId);
+          await pipelineMonitor.finishTracking(res && res.pipeline ? res.pipeline : null);
           // 1. Immediately update UI state optimistically so card flips to Imported with zero delay
           markStatementImportedOptimistically(stmtId, res.transactions_imported);
           unlockingStmtId = null;
@@ -606,6 +624,7 @@ export function initBankSyncComponent(container, { onSyncSuccess } = {}) {
           }
         } catch (err) {
           console.error(err);
+          await pipelineMonitor.failTracking(err.message || 'Statement import failed');
           // If the request timed out while the backend was still importing, poll the statement
           // list (every 5 s for up to 2 minutes) so the UI still updates once the import lands.
           let recovered = false;

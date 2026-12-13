@@ -150,7 +150,10 @@ def _process_file(file_path_or_uri: str, pdf_password: str, tracer: AgentTracer)
         #---------------------------------
 
         if file_extension == ".pdf":
+            import pipeline_tracker
+
             logger.info("PDF detected. Routing to Statement Extractor...")
+            pipeline_tracker.update_stage("unlock_scan", "running", detail="Checking file hash & PDF encryption...")
             db_manager = DatabaseManager()
             # The same statement imported twice (a re-upload, or two Gmail syncs at once) is
             # skipped here, before any AI call; the claim inside the save closes the race.
@@ -158,16 +161,37 @@ def _process_file(file_path_or_uri: str, pdf_password: str, tracer: AgentTracer)
             previous = db_manager.find_ingested_file(file_hash) if file_hash else None
             if previous:
                 logger.warning(f"Identical file already imported ({previous[0]} at {previous[1]}); skipped.")
-                return {"status": "success", "messages": [_already_imported_message(*previous)]}
+                msg = _already_imported_message(*previous)
+                pipeline_tracker.update_stage("unlock_scan", "done", detail="File SHA-256 already recorded in ledger (skipped duplicate).")
+                for sid in ("table_parse", "guardrails", "bank_and_learned_rules", "vector_rag_knn", "rules_and_rag_ollama", "ledger_and_rag_sync"):
+                    pipeline_tracker.update_stage(sid, "skipped", detail="Already imported earlier.")
+                return {"status": "success", "messages": [msg]}
 
             # The hash above is of the file as uploaded, so re-uploading the same locked file is
             # still recognised; the unlocked copy is what Gemini reads.
             if os.path.isfile(file_path_or_uri) and _unlock_for_reading(file_path_or_uri, pdf_password):
                 user_messages.append("Unlocked the password-protected PDF.")
+                pipeline_tracker.update_stage("unlock_scan", "running", detail="Unlocked password-protected PDF; scanning pages...")
+
+            if not config.LOCAL_RUNTIME:
+                pipeline_tracker.update_run_meta(parser_mode="cloud_multimodal")
+                pipeline_tracker.update_stage("unlock_scan", "done", detail="PDF unlocked and queued for Vertex AI extraction.")
+                pipeline_tracker.update_stage("table_parse", "running", detail=f"Extracting rows via {config.MODEL_NAME}...")
 
             with tracer.start_span("ingestion_agent.extract_pdf", {"file": os.path.basename(file_path_or_uri)}):
                 agent = StatementExtractor()
                 statement_data = agent.extract(file_path_or_uri)
+
+            if not config.LOCAL_RUNTIME:
+                pipeline_tracker.update_run_meta(
+                    summary_updates={"pages_total": getattr(agent, "pages_read", 0), "rows_extracted": len(statement_data.transactions)}
+                )
+                pipeline_tracker.update_stage(
+                    "table_parse",
+                    "done",
+                    detail=f"Extracted {len(statement_data.transactions)} rows across {getattr(agent, 'pages_read', 0)} page(s).",
+                    metrics={"rows": len(statement_data.transactions)},
+                )
 
             # "Found N transactions" is also read back by gmail_sync for the statement's count.
             page_count = getattr(agent, "pages_read", 0)
@@ -188,11 +212,20 @@ def _process_file(file_path_or_uri: str, pdf_password: str, tracer: AgentTracer)
 
             flagged_count = 0
             learned_applied = 0
+            self_transfer_count = 0
+            interest_auto_count = 0
+            redacted_rows = 0
+            blocked_rows = 0
             vector_candidates = []
             with tracer.start_span("clarification_and_reconciliation.screen_rows", {"rows": len(statement_data.transactions)}) as screen_span:
                 # Model Armor + DLP results for every narration, computed up front (DEC-063): with the
                 # Google APIs on, a few batched requests cover all rows; without them each row gets
                 # the same regex screen as before.
+                pipeline_tracker.update_stage(
+                    "guardrails",
+                    "running",
+                    detail=f"Screening {len(statement_data.transactions)} narration(s) with Model Armor & Financial DLP...",
+                )
                 raw_descs = [getattr(tx, "description", "") or "" for tx in statement_data.transactions]
                 armor_results = ModelArmor.inspect_prompts(raw_descs)
                 safe_rows = [i for i, res in enumerate(armor_results) if res.is_safe]
@@ -203,11 +236,25 @@ def _process_file(file_path_or_uri: str, pdf_password: str, tracer: AgentTracer)
                     armor_res = armor_results[row]
                     if not armor_res.is_safe:
                         tx.description = "[REDACTED_UNSAFE_NARRATION]"
+                        blocked_rows += 1
                     else:
                         dlp_res = dlp_results[row]
                         if dlp_res.redacted_count > 0:
                             tx.description = dlp_res.sanitized_text
+                            redacted_rows += 1
+                pipeline_tracker.update_stage(
+                    "guardrails",
+                    "done",
+                    detail=f"Screened {len(statement_data.transactions)} rows ({redacted_rows} PII redacted, {blocked_rows} unsafe blocked).",
+                    metrics={"screened": len(statement_data.transactions), "pii_redacted": redacted_rows, "blocked": blocked_rows},
+                )
 
+                pipeline_tracker.update_stage(
+                    "bank_and_learned_rules",
+                    "running",
+                    detail="Checking bank sweeps, interest rules, and Supabase learned rules...",
+                )
+                for tx in statement_data.transactions:
                     # 2. Reconciliation Agent: Self-transfer detection
                     if getattr(tx, 'is_self_transfer', False):
                         tx.category = "Transfer"
@@ -215,6 +262,7 @@ def _process_file(file_path_or_uri: str, pdf_password: str, tracer: AgentTracer)
                         tx.requires_human_review = (
                             config.LOCAL_RUNTIME and float(getattr(tx, "confidence", 0.0) or 0.0) < 85.0
                         )
+                        self_transfer_count += 1
                         user_messages.append(f"Self-transfer detected: {tx.description} (₹{tx.amount})")
                         continue
 
@@ -228,24 +276,74 @@ def _process_file(file_path_or_uri: str, pdf_password: str, tracer: AgentTracer)
                         learned_applied += 1
                         continue
 
+                    if (tx.category or "").strip().lower() == "interest" and float(getattr(tx, "confidence", 0.0) or 0.0) >= 85.0:
+                        interest_auto_count += 1
                     vector_candidates.append(tx)
+
+                pipeline_tracker.update_run_meta(
+                    summary_updates={"self_transfers": self_transfer_count, "learned_rules": learned_applied}
+                )
+                pipeline_tracker.update_stage(
+                    "bank_and_learned_rules",
+                    "done",
+                    detail=(
+                        f"{self_transfer_count} self-transfer(s), {interest_auto_count} bank interest, "
+                        f"{learned_applied} learned rule match(es); {len(vector_candidates)} sent to Vector RAG."
+                    ),
+                    metrics={
+                        "self_transfers": self_transfer_count,
+                        "interest": interest_auto_count,
+                        "learned_rules": learned_applied,
+                    },
+                )
 
                 # 4. Semantic Vector k-NN Categorization against verified historical transactions (DEC-079)
                 vec_stats = {"auto_categorized": 0, "suggested": 0}
                 if config.ENABLE_STATEMENT_RAG and vector_candidates:
                     import statement_rag
 
+                    pipeline_tracker.update_stage(
+                        "vector_rag_knn",
+                        "running",
+                        detail=f"Embedding {len(vector_candidates)} candidate(s) with {config.OLLAMA_EMBED_MODEL} and matching verified pgvector history...",
+                    )
                     with tracer.start_span("clarification_agent.vector_categorize", {"rows": len(vector_candidates)}) as vec_span:
                         vec_stats = statement_rag.apply_vector_categorization(
                             db_manager.pool, vector_candidates, valid_cats=valid_cats
                         )
                         tracer.add_attributes(vec_span, vec_stats)
+                    pipeline_tracker.update_run_meta(
+                        summary_updates={"vector_auto": vec_stats["auto_categorized"], "vector_suggested": vec_stats["suggested"]}
+                    )
+                    pipeline_tracker.update_stage(
+                        "vector_rag_knn",
+                        "done",
+                        detail=(
+                            f"Auto-categorized {vec_stats['auto_categorized']} row(s) (85–97%) · "
+                            f"pre-filled {vec_stats['suggested']} suggestion(s) from verified history."
+                        ),
+                        metrics={
+                            "auto_matched": vec_stats["auto_categorized"],
+                            "suggested": vec_stats["suggested"],
+                        },
+                    )
+                else:
+                    pipeline_tracker.update_stage(
+                        "vector_rag_knn",
+                        "skipped",
+                        detail="Statement RAG disabled or no remaining candidates.",
+                    )
 
                 # 5. Deterministic merchant regex + RAG-guided local Ollama suggestions for leftover rows
                 assist_stats = {"rule_suggested": 0, "ollama_suggested": 0}
                 if config.LOCAL_RUNTIME and vector_candidates:
                     import statement_rag
 
+                    pipeline_tracker.update_stage(
+                        "rules_and_rag_ollama",
+                        "running",
+                        detail="Applying Indian merchant rules & RAG-guided Ollama on remaining new merchants...",
+                    )
                     with tracer.start_span("clarification_agent.local_rag_suggest", {"rows": len(vector_candidates)}) as assist_span:
                         assist_stats = statement_rag.suggest_categories_with_rules_and_ollama(
                             db_manager.pool,
@@ -254,6 +352,30 @@ def _process_file(file_path_or_uri: str, pdf_password: str, tracer: AgentTracer)
                             canonical_cats=canonical_cats or None,
                         )
                         tracer.add_attributes(assist_span, assist_stats)
+                    pipeline_tracker.update_run_meta(
+                        summary_updates={
+                            "rule_suggested": assist_stats["rule_suggested"],
+                            "ollama_suggested": assist_stats["ollama_suggested"],
+                        }
+                    )
+                    pipeline_tracker.update_stage(
+                        "rules_and_rag_ollama",
+                        "done",
+                        detail=(
+                            f"Pre-filled {assist_stats['rule_suggested']} via merchant regex + "
+                            f"{assist_stats['ollama_suggested']} via RAG-guided {config.OLLAMA_MODEL} (review ON)."
+                        ),
+                        metrics={
+                            "regex_rules": assist_stats["rule_suggested"],
+                            "rag_ollama": assist_stats["ollama_suggested"],
+                        },
+                    )
+                else:
+                    pipeline_tracker.update_stage(
+                        "rules_and_rag_ollama",
+                        "skipped",
+                        detail="Local RAG-Ollama pass only runs in local runtime.",
+                    )
 
                 for tx in vector_candidates:
                     safe_cat = (tx.category or "").strip().lower()
@@ -263,6 +385,7 @@ def _process_file(file_path_or_uri: str, pdf_password: str, tracer: AgentTracer)
                         flagged_count += 1
                     else:
                         tx.requires_human_review = False
+                pipeline_tracker.update_run_meta(summary_updates={"flagged_review": flagged_count})
 
             if learned_applied > 0:
                 user_messages.append(f"Auto-categorized {learned_applied} transaction(s) using your learned rules.")
@@ -282,6 +405,11 @@ def _process_file(file_path_or_uri: str, pdf_password: str, tracer: AgentTracer)
             if flagged_count > 0:
                 user_messages.append(f"Flagged {flagged_count} transactions requiring human review.")
 
+            pipeline_tracker.update_stage(
+                "ledger_and_rag_sync",
+                "running",
+                detail=f"Saving & deduplicating {len(statement_data.transactions)} transactions against Supabase ledger...",
+            )
             try:
                 with tracer.start_span("reconciliation_agent.save_batch", {"rows": len(statement_data.transactions)}):
                     saved_ids = db_manager.save_transactions_batch(
@@ -291,14 +419,34 @@ def _process_file(file_path_or_uri: str, pdf_password: str, tracer: AgentTracer)
             except FileAlreadyImported as already:
                 # Another import of the same file (e.g. a second sync) committed first.
                 logger.warning(f"Identical file imported concurrently ({already.file_name}); nothing added.")
+                pipeline_tracker.update_stage("ledger_and_rag_sync", "skipped", detail="Already imported concurrently.")
                 return {"status": "success", "messages": [
                     _already_imported_message(already.file_name, already.imported_at, already.rows_imported)
                 ]}
+            counts_summary = _batch_counts(db_manager.last_batch_summary) or {}
+            pipeline_tracker.update_run_meta(
+                summary_updates={
+                    "added": int(counts_summary.get("added", 0)),
+                    "already_in_ledger": int(counts_summary.get("already", 0)),
+                }
+            )
+            pipeline_tracker.update_stage(
+                "ledger_and_rag_sync",
+                "running" if config.ENABLE_STATEMENT_RAG else "done",
+                detail=(
+                    f"Saved {counts_summary.get('added', 0)} new · {counts_summary.get('already', 0)} already in ledger"
+                    + ("; syncing RAG vectors..." if config.ENABLE_STATEMENT_RAG else ".")
+                ),
+                metrics={
+                    "added": int(counts_summary.get("added", 0)),
+                    "already_in_ledger": int(counts_summary.get("already", 0)),
+                },
+            )
             user_messages.extend(_duplicate_notes(db_manager.last_batch_summary))
             tracer.export_summary()
             logger.info(f"Saved {len(statement_data.transactions)} PDF transactions in batch.")
             return {"status": "success", "messages": user_messages,
-                    "summary": _batch_counts(db_manager.last_batch_summary),
+                    "summary": counts_summary,
                     "saved_ids": saved_ids or []}
 
         
