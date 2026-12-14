@@ -1157,13 +1157,24 @@ class DatabaseManager:
                                   SELECT id FROM categories WHERE LOWER(name) IN ('other', 'uncategorized')
                               )
                           )
+                        RETURNING id
                     """), {
                         "cat_id": target_cat_id,
                         "ttype": norm_type,
                         "istrans": is_transfer,
                         "pat_like": f"%{norm_pattern}%",
                     })
-                    rule_record["retroactively_updated"] = int(retro_res.rowcount or 0)
+                    retro_ids: list[int] = []
+                    if hasattr(retro_res, "fetchall"):
+                        try:
+                            retro_ids = [int(r[0]) for r in retro_res.fetchall() if r and r[0] is not None]
+                        except Exception:
+                            retro_ids = []
+                    rule_record["retroactively_updated"] = (
+                        len(retro_ids) if retro_ids else int(getattr(retro_res, "rowcount", 0) or 0)
+                    )
+                    if retro_ids:
+                        rule_record["retroactively_updated_ids"] = retro_ids
         except Exception as e:
             logger.warning(f"Database save_learned_rule fallback to in-memory store: {e}")
 

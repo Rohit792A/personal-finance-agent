@@ -6,7 +6,10 @@ import json
 import logging
 import re
 import textwrap
+import threading
+import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+import weakref
 
 from sqlalchemy import text
 
@@ -21,6 +24,45 @@ logger = logging.getLogger(__name__)
 _TABLE = "pfa_private.statement_chunks"
 _TX_TABLE = "pfa_private.transaction_embeddings"
 _MAX_CHUNK_CHARS = 520
+
+# Process-local cache so initialize(pool) runs DDL once per engine instead of 3x per edit.
+_init_lock = threading.Lock()
+_initialized_pool_ns: "weakref.WeakKeyDictionary[Any, str]" = weakref.WeakKeyDictionary()
+
+# Coalesced background RAG sync queue for interactive HTTP mutations (edits, creates, deletes).
+BACKGROUND_SYNC_DEBOUNCE_SECONDS: float = 0.75
+_BG_SYNC_MAX_DELAY_SECONDS: float = 3.0
+_bg_sync_lock = threading.Lock()
+_bg_sync_cond = threading.Condition(_bg_sync_lock)
+_bg_pending_jobs: Dict[int, Dict[str, Any]] = {}
+_bg_worker_thread: Optional[threading.Thread] = None
+_bg_running: bool = False
+
+
+def reset_runtime_caches() -> None:
+    """Clears per-pool schema initialization caches (primarily for tests)."""
+    with _init_lock:
+        _initialized_pool_ns.clear()
+
+
+def _get_cached_pool_namespace(pool) -> Optional[str]:
+    if pool is None:
+        return None
+    with _init_lock:
+        try:
+            return _initialized_pool_ns.get(pool)
+        except TypeError:
+            return None
+
+
+def _set_cached_pool_namespace(pool, namespace: str) -> None:
+    if pool is None or not namespace:
+        return
+    with _init_lock:
+        try:
+            _initialized_pool_ns[pool] = namespace
+        except TypeError:
+            pass
 
 # Vector k-NN categorization thresholds (cosine similarity = 1 - cosine_distance).
 _GENERIC_CATEGORIES = frozenset({"", "other", "uncategorized", "general", "unknown"})
@@ -100,8 +142,8 @@ def _vector_namespace(connection) -> Optional[str]:
     """)).scalar_one_or_none()
 
 
-def _vector_type(connection) -> str:
-    namespace = _vector_namespace(connection)
+def _vector_type(connection, pool=None) -> str:
+    namespace = _get_cached_pool_namespace(pool) or _vector_namespace(connection)
     if namespace is None:
         raise RuntimeError("Enable the vector extension in Supabase before enabling statement RAG.")
     return connection.dialect.identifier_preparer.quote_identifier(namespace)
@@ -159,11 +201,16 @@ def _is_verified_exemplar(
     return (not bool(requires_human_review)) and conf_val >= 85.0
 
 
-def initialize(pool) -> None:
+def initialize(pool, *, force: bool = False) -> None:
+    if not force and _get_cached_pool_namespace(pool):
+        return
     with pool.begin() as connection:
         # Serialize schema creation across app processes.
         connection.execute(text("SELECT pg_advisory_xact_lock(1250974623)"))
-        namespace = _vector_type(connection)
+        raw_namespace = _vector_namespace(connection)
+        if raw_namespace is None:
+            raise RuntimeError("Enable the vector extension in Supabase before enabling statement RAG.")
+        namespace = connection.dialect.identifier_preparer.quote_identifier(raw_namespace)
         connection.execute(text("CREATE SCHEMA IF NOT EXISTS pfa_private"))
         connection.execute(text(f"""
             CREATE TABLE IF NOT EXISTS {_TABLE} (
@@ -196,6 +243,7 @@ def initialize(pool) -> None:
         connection.execute(text("REVOKE ALL ON SCHEMA pfa_private FROM PUBLIC"))
         connection.execute(text(f"ALTER TABLE {_TABLE} ENABLE ROW LEVEL SECURITY"))
         connection.execute(text(f"ALTER TABLE {_TX_TABLE} ENABLE ROW LEVEL SECURITY"))
+    _set_cached_pool_namespace(pool, raw_namespace)
 
 
 def get_status(pool) -> Dict[str, Any]:
@@ -318,7 +366,7 @@ def index_pdf(pool, path, document_hash) -> int:
     if not records:
         return 0
     with pool.begin() as connection:
-        namespace = _vector_type(connection)
+        namespace = _vector_type(connection, pool=pool)
         result = connection.execute(text(f"""
             INSERT INTO {_TABLE} (document_hash, filename, page, ordinal, model, content, embedding)
             VALUES (:hash, :filename, :page, :ordinal, :model, :content, CAST(:embedding AS {namespace}.vector))
@@ -465,7 +513,7 @@ def index_transaction_embeddings(
             for item in to_embed
         ]
         with pool.begin() as connection:
-            namespace = _vector_type(connection)
+            namespace = _vector_type(connection, pool=pool)
             connection.execute(text(f"""
                 INSERT INTO {_TX_TABLE} (
                     transaction_id, model, content_hash, transaction_date, amount,
@@ -498,15 +546,44 @@ def index_transaction_embeddings(
     }
 
 
-def index_ledger(pool, *, month: Optional[str] = None) -> Dict[str, Any]:
+def _load_existing_chunk_embeddings(connection, filename: str, model: str) -> Dict[str, str]:
+    """Loads previously stored vector strings keyed by exact chunk text so unchanged chunks skip Ollama."""
+    try:
+        res = connection.execute(text(f"""
+            SELECT content, CAST(embedding AS TEXT)
+            FROM {_TABLE}
+            WHERE filename = :filename AND page = 0 AND model = :model
+        """), {"filename": filename, "model": model})
+        rows = res.fetchall() if hasattr(res, "fetchall") else []
+    except Exception:
+        return {}
+    cached: Dict[str, str] = {}
+    for row in rows:
+        if not row or len(row) < 2:
+            continue
+        content_val, emb_val = row[0], row[1]
+        if isinstance(content_val, str) and isinstance(emb_val, str):
+            emb_clean = emb_val.strip()
+            if emb_clean.startswith("[") and emb_clean.endswith("]"):
+                cached[content_val] = emb_clean
+    return cached
+
+
+def index_ledger(
+    pool,
+    *,
+    month: Optional[str] = None,
+    include_transactions: bool = True,
+) -> Dict[str, Any]:
     """Indexes existing Supabase ledger transactions into BOTH:
 
     1. `pfa_private.statement_chunks` (`page = 0`, `filename = 'Ledger (YYYY-MM)'`) for monthly
        narrative context in Q&A, and
-    2. `pfa_private.transaction_embeddings` (one 384-d vector per transaction) for per-transaction
-       Q&A retrieval and semantic k-NN categorization of incoming transactions.
+    2. `pfa_private.transaction_embeddings` (one 384-d vector per transaction, when
+       `include_transactions=True`) for per-transaction Q&A retrieval and semantic k-NN categorization.
 
-    Unchanged months and unchanged transactions are skipped with zero Ollama calls.
+    Unchanged months, unchanged chunks within an edited month, and unchanged transactions are skipped
+    with zero Ollama calls.
     """
     initialize(pool)
     model = config.OLLAMA_EMBED_MODEL
@@ -550,6 +627,7 @@ def index_ledger(pool, *, month: Optional[str] = None) -> Dict[str, Any]:
     months_indexed = 0
     months_unchanged = 0
     chunks_indexed = 0
+    chunks_reused = 0
 
     for tx_month in sorted(grouped.keys()):
         filename = f"Ledger ({tx_month})"
@@ -566,6 +644,7 @@ def index_ledger(pool, *, month: Optional[str] = None) -> Dict[str, Any]:
             if already:
                 months_unchanged += 1
                 continue
+            cached_embeddings = _load_existing_chunk_embeddings(connection, filename, model)
 
         chunks = _pack_lines_into_chunks(lines, max_chars=_MAX_CHUNK_CHARS)
         records = [
@@ -579,8 +658,17 @@ def index_ledger(pool, *, month: Optional[str] = None) -> Dict[str, Any]:
             }
             for ordinal, chunk in enumerate(chunks)
         ]
-        for start in range(0, len(records), 16):
-            batch = records[start:start + 16]
+        to_embed_records: List[Dict[str, Any]] = []
+        for record in records:
+            cached_vec = cached_embeddings.get(record["content"])
+            if cached_vec:
+                record["embedding"] = cached_vec
+                chunks_reused += 1
+            else:
+                to_embed_records.append(record)
+
+        for start in range(0, len(to_embed_records), 16):
+            batch = to_embed_records[start:start + 16]
             for record, vector in zip(batch, embed([record["content"] for record in batch]), strict=True):
                 record["embedding"] = json.dumps(vector)
 
@@ -588,7 +676,7 @@ def index_ledger(pool, *, month: Optional[str] = None) -> Dict[str, Any]:
             continue
 
         with pool.begin() as connection:
-            namespace = _vector_type(connection)
+            namespace = _vector_type(connection, pool=pool)
             # Remove outdated hash rows for this month before inserting the refreshed snapshot.
             connection.execute(text(f"""
                 DELETE FROM {_TABLE}
@@ -611,13 +699,16 @@ def index_ledger(pool, *, month: Optional[str] = None) -> Dict[str, Any]:
                     WHERE filename = :filename AND page = 0 AND model = :model
                 """), {"filename": f"Ledger ({clean_month})", "model": model})
 
-    tx_summary = index_transaction_embeddings(pool, month=clean_month or None)
+    tx_summary: Dict[str, Any] = {}
+    if include_transactions:
+        tx_summary = index_transaction_embeddings(pool, month=clean_month or None)
 
     return {
         "months_scanned": months_scanned,
         "months_indexed": months_indexed,
         "months_unchanged": months_unchanged,
         "chunks_indexed": chunks_indexed,
+        "chunks_reused": chunks_reused,
         **tx_summary,
     }
 
@@ -1146,6 +1237,8 @@ def sync_after_mutation(
 ) -> Dict[str, Any]:
     """Incrementally refreshes per-transaction vectors and affected monthly ledger chunks.
 
+    Only embeds the specific mutated `transaction_ids` (never re-scanning the entire month's
+    individual transactions) and reuses cached chunk vectors for unchanged portions of the month.
     Safe to call after uploads, manual edits, resolutions, or deletes: immediately returns
     when Statement RAG is disabled, and degrades cleanly if Ollama or pgvector is offline.
     """
@@ -1160,7 +1253,7 @@ def sync_after_mutation(
     }
 
     try:
-        if clean_ids and not clean_months:
+        if clean_ids:
             with pool.connect() as connection:
                 month_rows = connection.execute(text("""
                     SELECT DISTINCT to_char(transaction_date, 'YYYY-MM')
@@ -1177,7 +1270,7 @@ def sync_after_mutation(
 
         months_refreshed = 0
         for m in sorted(clean_months):
-            index_ledger(pool, month=m)
+            index_ledger(pool, month=m, include_transactions=False)
             months_refreshed += 1
 
         return {
@@ -1188,6 +1281,124 @@ def sync_after_mutation(
     except Exception as err:
         logger.debug("Incremental RAG vector sync skipped (%s): %s", type(err).__name__, err)
         return {"skipped": True, "error": type(err).__name__}
+
+
+def _background_sync_worker() -> None:
+    """Single serialized daemon worker that coalesces rapid transaction mutations into one RAG sync."""
+    global _bg_worker_thread, _bg_running
+    while True:
+        ready_batches: List[Tuple[Any, Optional[List[int]], Optional[List[str]]]] = []
+        with _bg_sync_cond:
+            while True:
+                if not _bg_pending_jobs:
+                    _bg_sync_cond.wait(timeout=30.0)
+                    if not _bg_pending_jobs:
+                        _bg_worker_thread = None
+                        return
+                    continue
+                now = time.monotonic()
+                earliest = min(job["ready_at"] for job in _bg_pending_jobs.values())
+                if earliest > now:
+                    _bg_sync_cond.wait(timeout=earliest - now)
+                    continue
+                ready_keys = [k for k, job in _bg_pending_jobs.items() if job["ready_at"] <= now]
+                for key in ready_keys:
+                    job = _bg_pending_jobs.pop(key)
+                    ready_batches.append((
+                        job["pool"],
+                        sorted(job["tx_ids"]) or None,
+                        sorted(job["months"]) or None,
+                    ))
+                _bg_running = True
+                break
+
+        try:
+            for pool_obj, tx_ids, month_list in ready_batches:
+                try:
+                    sync_after_mutation(pool_obj, transaction_ids=tx_ids, months=month_list)
+                except Exception as err:
+                    logger.debug("Background RAG vector sync error (%s): %s", type(err).__name__, err)
+        finally:
+            with _bg_sync_cond:
+                _bg_running = False
+                _bg_sync_cond.notify_all()
+
+
+def schedule_sync_after_mutation(
+    pool,
+    *,
+    transaction_ids: Optional[Iterable[int]] = None,
+    months: Optional[Iterable[str]] = None,
+    debounce_seconds: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Non-blocking background scheduler for incremental RAG sync after interactive UI mutations.
+
+    Coalesces rapid consecutive edits/creates/deletes into a single serialized background batch so
+    HTTP mutation endpoints return immediately once PostgreSQL commits.
+    """
+    global _bg_worker_thread
+    if not config.ENABLE_STATEMENT_RAG or pool is None:
+        return {"scheduled": False, "skipped": True}
+
+    clean_ids = {int(tid) for tid in (transaction_ids or []) if tid is not None}
+    clean_months = {
+        str(m).strip()[:7]
+        for m in (months or [])
+        if m and re.fullmatch(r"\d{4}-(?:0[1-9]|1[0-2])", str(m).strip()[:7])
+    }
+    if not clean_ids and not clean_months:
+        return {"scheduled": False, "skipped": True}
+
+    delay = BACKGROUND_SYNC_DEBOUNCE_SECONDS if debounce_seconds is None else max(0.0, float(debounce_seconds))
+    now = time.monotonic()
+    pool_key = id(pool)
+
+    with _bg_sync_cond:
+        job = _bg_pending_jobs.get(pool_key)
+        if job is None:
+            _bg_pending_jobs[pool_key] = {
+                "pool": pool,
+                "tx_ids": set(clean_ids),
+                "months": set(clean_months),
+                "first_at": now,
+                "ready_at": now + delay,
+            }
+        else:
+            job["tx_ids"].update(clean_ids)
+            job["months"].update(clean_months)
+            max_ready = job["first_at"] + _BG_SYNC_MAX_DELAY_SECONDS
+            job["ready_at"] = min(max_ready, now + delay)
+
+        if _bg_worker_thread is None or not _bg_worker_thread.is_alive():
+            _bg_worker_thread = threading.Thread(
+                target=_background_sync_worker,
+                name="pfa-rag-sync",
+                daemon=True,
+            )
+            _bg_worker_thread.start()
+        _bg_sync_cond.notify_all()
+
+    return {
+        "scheduled": True,
+        "skipped": False,
+        "queued_transactions": len(clean_ids),
+        "queued_months": len(clean_months),
+    }
+
+
+def flush_background_sync(timeout: float = 10.0) -> bool:
+    """Forces all pending background RAG sync jobs to run immediately and waits for completion."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    with _bg_sync_cond:
+        for job in _bg_pending_jobs.values():
+            job["ready_at"] = 0.0
+        _bg_sync_cond.notify_all()
+        while _bg_pending_jobs or _bg_running:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            _bg_sync_cond.wait(timeout=remaining)
+        return True
 
 
 def retrieve(

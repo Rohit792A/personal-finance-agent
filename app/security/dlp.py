@@ -182,7 +182,7 @@ class FinancialDLPPipeline:
                 redacted_text = redacted_text[:start] + token_placeholder + redacted_text[end:]
 
         if token_map:
-            logger.info(f"[Cloud DLP] Redacted {len(token_map)} sensitive financial entities: {list(counts.keys())}")
+            logger.debug(f"[Local DLP] Redacted {len(token_map)} sensitive financial entities: {list(counts.keys())}")
 
         return redacted_text, token_map
 

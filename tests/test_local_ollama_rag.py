@@ -1026,7 +1026,7 @@ def test_match_category_endpoint_and_auto_sync_on_transaction_mutation(local_run
         )
         assert r_bad.status_code == 400
 
-    # Creating a transaction triggers incremental vector sync automatically
+    # Creating a transaction schedules non-blocking incremental vector sync automatically
     fake_conn = MagicMock()
     fake_conn.execute.side_effect = [
         SimpleNamespace(fetchone=lambda: (2,)),     # category lookup
@@ -1048,6 +1048,7 @@ def test_match_category_endpoint_and_auto_sync_on_transaction_mutation(local_run
             headers=headers,
         )
         assert r_create.status_code == 200
+        assert statement_rag.flush_background_sync(timeout=5.0) is True
         mock_sync.assert_called_once_with(fake_db.pool, transaction_ids=[777], months=["2026-10"])
 
 
@@ -1505,6 +1506,221 @@ def test_realtime_pipeline_tracker_and_rest_endpoints(local_runtime_env):
     assert "Wrong password" in err_run["error"]
     assert err_run["stages"][0]["status"] == "error"
     pipeline_tracker.clear_runs()
+
+
+def test_transaction_edits_return_immediately_and_coalesce_background_rag_sync(local_runtime_env, monkeypatch):
+    import threading
+    import time
+
+    client = TestClient(api.app, raise_server_exceptions=False)
+    headers = {"Authorization": f"Bearer {_firebase_jwt()}"}
+    fake_db = MagicMock()
+
+    # Two rapid PUT edits: first also retroactively updates tx #2001 via learned_rule
+    fake_conn_1 = MagicMock()
+    fake_conn_1.execute.side_effect = [
+        SimpleNamespace(fetchone=lambda: (2,)),
+        SimpleNamespace(fetchone=lambda: ("EXPENSE",)),
+    ]
+    fake_conn_2 = MagicMock()
+    fake_conn_2.execute.side_effect = [
+        SimpleNamespace(fetchone=lambda: (3,)),
+        SimpleNamespace(fetchone=lambda: ("EXPENSE",)),
+    ]
+    fake_db.pool.begin.return_value.__enter__.side_effect = [fake_conn_1, fake_conn_2]
+    fake_db.save_learned_rule.side_effect = [
+        {"pattern": "swiggy", "category": "Food", "retroactively_updated": 1, "retroactively_updated_ids": [2001]},
+        {"pattern": "uber", "category": "Transportation", "retroactively_updated": 0},
+    ]
+
+    sync_started = threading.Event()
+    release_sync = threading.Event()
+    calls = []
+
+    def slow_sync(pool, *, transaction_ids=None, months=None):
+        calls.append((pool, list(transaction_ids or []), list(months or [])))
+        sync_started.set()
+        release_sync.wait(timeout=5.0)
+        return {"skipped": False}
+
+    # Long debounce while enqueuing both edits so they coalesce deterministically before flush
+    monkeypatch.setattr(statement_rag, "BACKGROUND_SYNC_DEBOUNCE_SECONDS", 2.0)
+
+    with patch("api.DatabaseManager", return_value=fake_db), \
+         patch("statement_rag.sync_after_mutation", side_effect=slow_sync):
+        t0 = time.monotonic()
+        r1 = client.put(
+            "/transactions/1946",
+            json={"description": "UPI/SWIGGY INSTAMART", "category": "Food", "amount": 450.0},
+            headers=headers,
+        )
+        r2 = client.put(
+            "/transactions/1947",
+            json={"description": "UPI/UBER INDIA", "category": "Transportation", "amount": 220.0},
+            headers=headers,
+        )
+        elapsed = time.monotonic() - t0
+        assert r1.status_code == 200
+        assert r2.status_code == 200
+        # HTTP responses must NOT block waiting on the 2s debounce or slow Ollama sync
+        assert elapsed < 1.5
+
+        release_sync.set()
+        assert statement_rag.flush_background_sync(timeout=5.0) is True
+
+    # Both edits + retroactively updated tx #2001 coalesced into ONE background sync batch
+    assert len(calls) == 1
+    assert calls[0][0] is fake_db.pool
+    assert calls[0][1] == [1946, 1947, 2001]
+
+
+def test_index_ledger_reuses_unchanged_chunk_vectors_and_sync_skips_full_month_tx_scan(local_runtime_env, monkeypatch):
+    stored: dict[tuple[str, str, int, int], dict] = {}
+    embed_texts: list[list[str]] = []
+
+    def fake_embed(texts):
+        embed_texts.append(list(texts))
+        return [[round(0.1 + 0.001 * i, 4)] * 384 for i, _ in enumerate(texts)]
+
+    monkeypatch.setattr(statement_rag, "embed", fake_embed)
+
+    # 20 rows in 2026-11 (~4-5 chunks at 520 chars/chunk)
+    tx_rows_chunks = [
+        (f"2026-11-{day:02d}", "2026-11", 100.0 + day, "EXPENSE", "Food",
+         f"UPI/MERCHANT{day:02d}/ORDER/ITEM DESCRIPTION LONG TEXT {day:02d}")
+        for day in range(1, 21)
+    ]
+
+    class FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        @property
+        def dialect(self):
+            return SimpleNamespace(
+                identifier_preparer=SimpleNamespace(quote_identifier=lambda x: f'"{x}"')
+            )
+
+        def execute(self, stmt, params=None):
+            sql = str(stmt)
+            if "pg_extension" in sql:
+                return SimpleNamespace(scalar_one_or_none=lambda: "extensions")
+            if "to_regclass" in sql:
+                return SimpleNamespace(scalar_one=lambda: True)
+            if "SELECT content, CAST(embedding AS TEXT)" in sql:
+                matches = [
+                    (rec["content"], rec["embedding"])
+                    for rec in stored.values()
+                    if rec["filename"] == params["filename"] and rec["page"] == 0 and rec["model"] == params["model"]
+                ]
+                return SimpleNamespace(fetchall=lambda: matches)
+            if "WHERE document_hash = :hash AND model = :model AND page = 0" in sql:
+                hit = any(k[0] == params["hash"] and k[1] == params["model"] and k[2] == 0 for k in stored)
+                return SimpleNamespace(first=lambda: (1,) if hit else None)
+            if "DELETE FROM pfa_private.statement_chunks" in sql:
+                for k in list(stored.keys()):
+                    rec = stored[k]
+                    if rec["filename"] == params["filename"] and k[2] == 0 and k[0] != params["hash"]:
+                        del stored[k]
+                return SimpleNamespace(rowcount=0)
+            if "INSERT INTO pfa_private.statement_chunks" in sql:
+                inserted = 0
+                for rec in params:
+                    key = (rec["hash"], rec["model"], rec["page"], rec["ordinal"])
+                    if key not in stored:
+                        stored[key] = dict(rec)
+                        inserted += 1
+                return SimpleNamespace(rowcount=inserted)
+            if "SELECT DISTINCT to_char(transaction_date, 'YYYY-MM')" in sql:
+                return SimpleNamespace(fetchall=lambda: [("2026-11",)])
+            if "FROM transactions t" in sql:
+                return SimpleNamespace(fetchall=lambda: tx_rows_chunks)
+            return SimpleNamespace(first=lambda: None, fetchall=lambda: [])
+
+    fake_pool = SimpleNamespace(connect=lambda: FakeConn(), begin=lambda: FakeConn())
+
+    # Initial chunk-only index creates multiple chunks
+    r1 = statement_rag.index_ledger(fake_pool, month="2026-11", include_transactions=False)
+    total_chunks = r1["chunks_indexed"]
+    assert total_chunks >= 3
+    assert r1["chunks_reused"] == 0
+    assert len(embed_texts) == 1
+    assert len(embed_texts[0]) == total_chunks
+
+    # Modify ONLY the last transaction in the month -> all earlier chunks must be reused with 0 Ollama calls
+    tx_rows_chunks[-1] = (
+        "2026-11-20", "2026-11", 120.0, "EXPENSE", "Travel",
+        "UPI/MERCHANT20/ORDER/ITEM DESCRIPTION LONG TEXT 20",
+    )
+    embed_texts.clear()
+
+    with patch.object(statement_rag, "index_transaction_embeddings", return_value={"transactions_indexed": 1}) as mock_tx_idx:
+        sync_res = statement_rag.sync_after_mutation(fake_pool, transaction_ids=[1946])
+
+    assert sync_res["skipped"] is False
+    assert sync_res["months_refreshed"] == 1
+    # Must ONLY embed transaction_ids=[1946], NEVER call index_transaction_embeddings(month="2026-11")
+    mock_tx_idx.assert_called_once_with(fake_pool, transaction_ids=[1946])
+    # Only the 1 modified chunk was sent to Ollama; all other chunks reused cached vectors!
+    assert len(embed_texts) == 1
+    assert len(embed_texts[0]) == 1
+
+
+def test_statement_rag_initialize_cached_per_pool_and_dlp_logs_debug(local_runtime_env, caplog):
+    import logging
+    from security.dlp import FinancialDLPPipeline
+
+    statement_rag.reset_runtime_caches()
+    ddl_execs = []
+
+    class FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        @property
+        def dialect(self):
+            return SimpleNamespace(
+                identifier_preparer=SimpleNamespace(quote_identifier=lambda x: f'"{x}"')
+            )
+
+        def execute(self, stmt, params=None):
+            sql = str(stmt)
+            ddl_execs.append(sql)
+            if "pg_extension" in sql:
+                return SimpleNamespace(scalar_one_or_none=lambda: "extensions")
+            return SimpleNamespace(first=lambda: None)
+
+    class HashablePool:
+        def begin(self):
+            return FakeConn()
+
+    pool = HashablePool()
+    statement_rag.initialize(pool)
+    first_count = len(ddl_execs)
+    assert first_count >= 7
+
+    # Second initialize(pool) on the same pool skips all redundant DDL round-trips
+    statement_rag.initialize(pool)
+    assert len(ddl_execs) == first_count
+
+    # force=True re-runs DDL explicitly
+    statement_rag.initialize(pool, force=True)
+    assert len(ddl_execs) == first_count * 2
+    statement_rag.reset_runtime_caches()
+
+    # Local regex DLP redaction must not spam INFO logs (uses DEBUG with [Local DLP] label)
+    with caplog.at_level(logging.INFO, logger="security.dlp"):
+        redacted, tokens = FinancialDLPPipeline().redact("UPI/TRANSFER A/C 123456789012")
+    assert "[ACCOUNT_1]" in redacted
+    assert tokens
+    assert not [r for r in caplog.records if r.levelno >= logging.INFO]
+
 
 
 

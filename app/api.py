@@ -864,8 +864,8 @@ def create_transaction(payload: TransactionCreate):
             }).fetchone()[0]
 
         if config.ENABLE_STATEMENT_RAG:
-            from statement_rag import sync_after_mutation
-            sync_after_mutation(db.pool, transaction_ids=[new_id], months=[str(payload.date)[:7]])
+            from statement_rag import schedule_sync_after_mutation
+            schedule_sync_after_mutation(db.pool, transaction_ids=[new_id], months=[str(payload.date)[:7]])
 
         return {
             "status": "success",
@@ -1055,8 +1055,11 @@ async def resolve_transaction_category(
                 )
 
         if config.ENABLE_STATEMENT_RAG:
-            from statement_rag import sync_after_mutation
-            sync_after_mutation(db.pool, transaction_ids=[tx_id])
+            from statement_rag import schedule_sync_after_mutation
+            sync_ids = [tx_id]
+            if isinstance(learned_rule, dict) and learned_rule.get("retroactively_updated_ids"):
+                sync_ids.extend(learned_rule["retroactively_updated_ids"])
+            schedule_sync_after_mutation(db.pool, transaction_ids=sync_ids)
 
         return {
             "status": "success",
@@ -1151,8 +1154,11 @@ def update_transaction(transaction_id: int, payload: TransactionUpdate):
                 logger.warning(f"Could not save learned rule for edited tx #{transaction_id}: {rule_err}")
 
         if config.ENABLE_STATEMENT_RAG:
-            from statement_rag import sync_after_mutation
-            sync_after_mutation(db.pool, transaction_ids=[transaction_id])
+            from statement_rag import schedule_sync_after_mutation
+            sync_ids = [transaction_id]
+            if isinstance(learned_rule, dict) and learned_rule.get("retroactively_updated_ids"):
+                sync_ids.extend(learned_rule["retroactively_updated_ids"])
+            schedule_sync_after_mutation(db.pool, transaction_ids=sync_ids)
 
         return {
             "status": "success",
@@ -1184,8 +1190,8 @@ def delete_transaction(transaction_id: int):
             if res.rowcount == 0:
                 raise HTTPException(status_code=404, detail=f"Transaction #{transaction_id} not found")
         if config.ENABLE_STATEMENT_RAG and deleted_month:
-            from statement_rag import sync_after_mutation
-            sync_after_mutation(db.pool, months=[deleted_month])
+            from statement_rag import schedule_sync_after_mutation
+            schedule_sync_after_mutation(db.pool, months=[deleted_month])
         return {
             "status": "success",
             "message": f"Transaction #{transaction_id} deleted successfully"
@@ -2525,7 +2531,7 @@ def apply_master_category_resolutions(payload: MasterApplyRequest):
     if result.get("status") == "FAILED":
         raise HTTPException(status_code=403, detail=result.get("error", "Failed to apply master resolutions"))
     if config.ENABLE_STATEMENT_RAG and payload.updates:
-        from statement_rag import sync_after_mutation
+        from statement_rag import schedule_sync_after_mutation
 
         applied_ids = [
             int(u.get("transaction_id") or u.get("id"))
@@ -2535,7 +2541,7 @@ def apply_master_category_resolutions(payload: MasterApplyRequest):
         if applied_ids:
             db = DatabaseManager()
             try:
-                sync_after_mutation(db.pool, transaction_ids=applied_ids)
+                schedule_sync_after_mutation(db.pool, transaction_ids=applied_ids)
             finally:
                 db.close()
     return result
