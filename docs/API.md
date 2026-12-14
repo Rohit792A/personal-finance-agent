@@ -135,8 +135,8 @@ Gmail routes return `403` (`Gmail sync is turned off in the demo.`) in the demo.
 | --- | --- | --- |
 | `GET` | `/transactions/months` | Per-period summaries for the ledger navigator: `{months, years, all}`. Each period has counts, income, expense, net, opening and closing balances, and the number of rows that need review. `all` covers all time. |
 | `GET` | `/transactions` | Lists transactions. Returns `{transactions, total}`. Query parameters are below. |
-| `POST` | `/transactions` | Adds a transaction by hand. Body: [`TransactionCreate`](#request-bodies). Returns `{status, message, id}`. |
-| `PUT` | `/transactions/{transaction_id}` | Updates clean `display_title`, category, and amount while preserving the immutable raw bank narration and 12-digit UTR in `description`/`utr_reference` (supports `reset_display_title=true`). Body: [`TransactionUpdate`](#request-bodies). A category edit can also save a learned payee rule anchored to the preserved bank narration (`learned_rule` or `null`). Returns `{status, display_title, raw_description, utr_reference, learned_rule, message}`; `404` if the transaction doesn't exist. |
+| `POST` | `/transactions` | Adds a transaction by hand (validating `YYYY-MM-DD` dates and upserting missing categories safely). Body: [`TransactionCreate`](#request-bodies). Returns `{status, message, id, date, month, type, category}`. |
+| `PUT` | `/transactions/{transaction_id}` | Updates clean `display_title`, optional `date` (`YYYY-MM-DD`), optional `type` (`EXPENSE`/`INCOME`/`TRANSFER`), category (safely upserted if new), and amount while preserving the immutable raw bank narration and 12-digit UTR in `description`/`utr_reference` (supports `reset_display_title=true` and re-syncs both old and new months in Statement RAG when moved across months). Body: [`TransactionUpdate`](#request-bodies). A category edit can also save a learned payee rule anchored to the preserved bank narration (`learned_rule` or `null`). Returns `{status, date, month, type, display_title, raw_description, utr_reference, learned_rule, message}`; `404` if the transaction doesn't exist. |
 | `DELETE` | `/transactions/{transaction_id}` | Deletes a transaction and any linked asset entries. Returns `{status, message}`; `404` if it doesn't exist. |
 
 Query parameters of `GET /transactions`:
@@ -263,7 +263,7 @@ Field names and defaults come from the Pydantic models in [`app/api.py`](../app/
 | Model | Fields |
 | --- | --- |
 | `TransactionCreate` | `date` (`YYYY-MM-DD`), `description`, optional `display_title`, `category`, `amount`, `type` (default `EXPENSE`) |
-| `TransactionUpdate` | optional `display_title`, optional `reset_display_title` (default `false`), optional `description` (legacy fallback), `category`, `amount` |
+| `TransactionUpdate` | optional `display_title`, optional `reset_display_title` (default `false`), optional `description` (legacy fallback), optional `date` (`YYYY-MM-DD`), optional `type` (`EXPENSE`/`INCOME`/`TRANSFER`), `category`, `amount` |
 | `BudgetUpdate` | `category`, `monthly_budget` |
 | `ChatRequest` | `message`; `history`: earlier turns as `[{role: "user" or "model", content}]` (default `[]`) |
 | `GmailSettingsRequest` | `email_address`; `app_password` (Google app password); `pdf_password` (default `""`); `allowed_senders` (comma-separated allowlist of bank senders); `auto_sync_enabled` (default `true`); `sync_interval_hours` (default `24`) |

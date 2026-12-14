@@ -1298,12 +1298,18 @@ export class LedgerComponent {
         } else if (action === 'open-flagged-all') {
           this.navigateToStage('ledger', { month: 'ALL', search: '', onlyReview: true });
         } else if (action === 'add-manual-tx') {
-          addTransactionModal.open(async (payload) => {
-            await createTransaction(payload);
-            toast.show('Transaction added successfully!', 'success');
-            await this.loadMonths();
-            this.renderDrillStage();
-          });
+          addTransactionModal.open(
+            async (payload) => {
+              await createTransaction(payload);
+              const savedMonth = String(payload.date || '').slice(0, 7);
+              const monthLabel = savedMonth ? formatMonthYear(savedMonth) : 'ledger';
+              toast.show(`Transaction added to ${monthLabel}!`, 'success');
+              this.options.onDataMutated?.();
+              await this.loadMonths();
+              this.renderDrillStage();
+            },
+            { defaultMonth: this.selectedMonth }
+          );
         }
       });
     });
@@ -1449,12 +1455,32 @@ export class LedgerComponent {
 
     // Add manual transaction
     addTxBtn.addEventListener('click', () => {
-      addTransactionModal.open(async (payload) => {
-        await createTransaction(payload);
-        toast.show('Transaction added successfully!', 'success');
-        await this.loadMonths();
-        await this.loadData();
-      });
+      addTransactionModal.open(
+        async (payload) => {
+          await createTransaction(payload);
+          const savedMonth = String(payload.date || '').slice(0, 7);
+          const monthLabel = savedMonth ? formatMonthYear(savedMonth) : 'ledger';
+          this.options.onDataMutated?.();
+
+          // Clear filters that would hide the newly added entry
+          this.onlyReviewFilter = false;
+          if (this.typeFilter !== 'ALL' && payload.type && this.typeFilter !== String(payload.type).toUpperCase()) {
+            this.typeFilter = 'ALL';
+            if (typeFilter) typeFilter.value = 'ALL';
+          }
+
+          if (savedMonth && this.selectedMonth !== 'ALL' && savedMonth !== this.selectedMonth) {
+            toast.show(`Transaction added to ${monthLabel} — switched view to ${monthLabel}.`, 'success');
+            await this.loadMonths();
+            this.navigateToStage('ledger', { month: savedMonth, search: '', onlyReview: false });
+          } else {
+            toast.show(`Transaction added to ${monthLabel}!`, 'success');
+            await this.loadMonths();
+            await this.loadData();
+          }
+        },
+        { defaultMonth: this.selectedMonth }
+      );
     });
 
     // Export CSV
@@ -2256,6 +2282,7 @@ export class LedgerComponent {
       this.updateReviewBanner();
       this.applyFilter();
       this.updateStats();
+      this.options.onDataMutated?.();
       await this.loadMonths();
     });
   }
@@ -2270,6 +2297,7 @@ export class LedgerComponent {
     try {
       await deleteTransaction(id);
       toast.show('Transaction deleted.', 'info');
+      this.options.onDataMutated?.();
       await this.loadMonths();
       await this.loadData();
     } catch (err) {
@@ -2286,9 +2314,18 @@ export class LedgerComponent {
 
     editModal.open(tx, async (updatedPayload) => {
       await updateTransaction(tx.id, updatedPayload);
-      toast.show(`Transaction #${tx.id} updated successfully!`, 'success');
-      await this.loadMonths();
-      await this.loadData();
+      this.options.onDataMutated?.();
+      const updatedMonth = String(updatedPayload.date || '').slice(0, 7);
+      if (updatedMonth && this.selectedMonth !== 'ALL' && updatedMonth !== this.selectedMonth) {
+        const monthLabel = formatMonthYear(updatedMonth);
+        toast.show(`Transaction #${tx.id} updated and moved to ${monthLabel}!`, 'success');
+        await this.loadMonths();
+        this.navigateToStage('ledger', { month: updatedMonth, search: this.searchQuery, onlyReview: false });
+      } else {
+        toast.show(`Transaction #${tx.id} updated successfully!`, 'success');
+        await this.loadMonths();
+        await this.loadData();
+      }
     });
   }
 

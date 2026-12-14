@@ -1850,6 +1850,110 @@ def test_transactions_api_returns_clean_titles_and_preserves_raw_utr_on_edit(loc
         mock_sched.assert_called_once_with(fake_db.pool, transaction_ids=[501])
 
 
+def test_create_transaction_upserts_missing_category_and_validates_date(local_runtime_env):
+    client = TestClient(api.app, raise_server_exceptions=False)
+    headers = {"Authorization": f"Bearer {_firebase_jwt()}"}
+    fake_db = MagicMock()
+    fake_conn = MagicMock()
+    executed_sqls = []
+
+    def _exec(stmt, params=None):
+        sql = str(stmt)
+        executed_sqls.append((sql, dict(params or {})))
+        if "SELECT id FROM categories" in sql:
+            return SimpleNamespace(fetchone=lambda: None)
+        if "INSERT INTO categories" in sql:
+            return SimpleNamespace(fetchone=lambda: (15,))
+        if "INSERT INTO transactions" in sql:
+            return SimpleNamespace(fetchone=lambda: (901,))
+        return SimpleNamespace(fetchone=lambda: None)
+
+    fake_conn.execute.side_effect = _exec
+    fake_db.pool.begin.return_value.__enter__.return_value = fake_conn
+
+    with patch("api.DatabaseManager", return_value=fake_db), \
+         patch("statement_rag.schedule_sync_after_mutation") as mock_sched:
+        r_bad = client.post(
+            "/transactions",
+            json={
+                "date": "not-a-date",
+                "description": "Salary Nov",
+                "category": "Paycheck",
+                "amount": 53455.0,
+                "type": "INCOME",
+            },
+            headers=headers,
+        )
+        assert r_bad.status_code == 400
+
+        r_ok = client.post(
+            "/transactions",
+            json={
+                "date": "2026-11-30",
+                "description": "Salary Nov",
+                "category": "Paycheck",
+                "amount": 53455.0,
+                "type": "INCOME",
+            },
+            headers=headers,
+        )
+        assert r_ok.status_code == 200
+        body = r_ok.json()
+        assert body["id"] == 901
+        assert body["date"] == "2026-11-30"
+        assert body["month"] == "2026-11"
+        assert body["type"] == "INCOME"
+        assert body["category"] == "Paycheck"
+        assert any("INSERT INTO categories" in s and p.get("name") == "Paycheck" for s, p in executed_sqls)
+        assert any("INSERT INTO transactions" in s and p.get("cat_id") == 15 for s, p in executed_sqls)
+        mock_sched.assert_called_once_with(fake_db.pool, transaction_ids=[901], months=["2026-11"])
+
+
+def test_update_transaction_moves_date_across_months_and_updates_type(local_runtime_env):
+    client = TestClient(api.app, raise_server_exceptions=False)
+    headers = {"Authorization": f"Bearer {_firebase_jwt()}"}
+    fake_db = MagicMock()
+    fake_conn = MagicMock()
+    captured = {}
+
+    def _exec(stmt, params=None):
+        sql = str(stmt)
+        if "SELECT transaction_date FROM transactions" in sql:
+            return SimpleNamespace(fetchone=lambda: ("2026-12-30",))
+        if "SELECT id FROM categories" in sql:
+            return SimpleNamespace(fetchone=lambda: (15,))
+        captured.update(params or {})
+        return SimpleNamespace(fetchone=lambda: ("INCOME", "Salary Nov", "Salary Nov", None, "2026-11-30"))
+
+    fake_conn.execute.side_effect = _exec
+    fake_db.pool.begin.return_value.__enter__.return_value = fake_conn
+    fake_db.save_learned_rule.return_value = {"pattern": "salary nov", "category": "Paycheck", "retroactively_updated": 0}
+
+    with patch("api.DatabaseManager", return_value=fake_db), \
+         patch("statement_rag.schedule_sync_after_mutation") as mock_sched:
+        r_put = client.put(
+            "/transactions/901",
+            json={
+                "display_title": "Salary Nov",
+                "date": "2026-11-30",
+                "type": "INCOME",
+                "category": "Paycheck",
+                "amount": 53455.0,
+            },
+            headers=headers,
+        )
+        assert r_put.status_code == 200
+        body = r_put.json()
+        assert body["date"] == "2026-11-30"
+        assert body["month"] == "2026-11"
+        assert body["type"] == "INCOME"
+        assert captured["new_date"] == "2026-11-30"
+        assert captured["explicit_type"] == "INCOME"
+        # Both the previous month (2026-12) and destination month (2026-11) are re-synced in RAG
+        mock_sched.assert_called_once_with(fake_db.pool, transaction_ids=[901], months=["2026-11", "2026-12"])
+
+
+
 
 
 

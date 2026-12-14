@@ -152,6 +152,9 @@ export class LegacyBridge {
           onNavigatePage: (pageId) => {
             this.openLegacyPage(pageId);
           },
+          onDataMutated: () => {
+            this.refreshAll('transactions');
+          },
         });
         this.componentMonth.set('ledger', url.month);
         break;
@@ -204,10 +207,10 @@ export class LegacyBridge {
     }
   }
 
-  /** Reloads every mounted screen (after uploads and Gmail syncs). */
+  /** Reloads every mounted screen (after uploads, Gmail syncs, and ledger mutations). */
   refreshAll(source?: ScreenId): void {
     if (!this.active) return;
-    void this.ledger?.initData();
+    if (source !== 'transactions') void this.ledger?.initData();
     void this.analytics?.initData();
     void this.budgets?.initData();
     void this.recurring?.loadRecurring();

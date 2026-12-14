@@ -82,6 +82,8 @@ export async function updateTransaction(
     description?: string;
     display_title?: string | null;
     reset_display_title?: boolean;
+    date?: string;
+    type?: string;
     category: string;
     amount: number | string;
   },
@@ -100,6 +102,12 @@ export async function updateTransaction(
   }
   if (payload.description !== undefined) {
     body.description = payload.description;
+  }
+  if (payload.date) {
+    body.date = payload.date;
+  }
+  if (payload.type) {
+    body.type = payload.type;
   }
   return apiClient(API_ENDPOINTS.TRANSACTION_BY_ID(id), {
     method: 'PUT',

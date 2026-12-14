@@ -21,6 +21,7 @@ export interface LedgerOptions {
   onNavigatePage?: (pageId: string) => void;
   onStageChange?: (stage: LedgerStage, state: LedgerStageState) => void;
   onSearchChange?: (query: string) => void;
+  onDataMutated?: () => void;
 }
 
 export interface LedgerInstance {

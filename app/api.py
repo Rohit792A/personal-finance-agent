@@ -228,6 +228,8 @@ class TransactionUpdate(BaseModel):
     description: Optional[str] = None
     display_title: Optional[str] = None
     reset_display_title: bool = False
+    date: Optional[str] = None
+    type: Optional[str] = None
     category: str
     amount: float
 
@@ -847,22 +849,79 @@ def get_transactions(
         db.close()
 
 
+_CANONICAL_CATEGORY_NAMES: Dict[str, str] = {
+    "food": "Food",
+    "health/medical": "Health/Medical",
+    "home": "Home",
+    "transportation": "Transportation",
+    "personal": "Personal",
+    "rent": "Rent",
+    "utilities": "Utilities",
+    "travel": "Travel",
+    "debt": "Debt",
+    "investment": "Investment",
+    "sip": "SIP",
+    "stocks": "Stocks",
+    "savings": "Savings",
+    "paycheck": "Paycheck",
+    "bonus": "Bonus",
+    "interest": "Interest",
+    "transfer": "Transfer",
+    "other": "Other",
+}
+_VALID_TX_TYPES = frozenset({"EXPENSE", "INCOME", "TRANSFER"})
+
+
+def _parse_iso_date_str(raw: Optional[str]) -> Optional[str]:
+    """Validates a YYYY-MM-DD date string; returns normalized YYYY-MM-DD or None if blank."""
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    try:
+        return date.fromisoformat(cleaned[:10]).isoformat()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid date format. Expected YYYY-MM-DD.") from exc
+
+
+def _resolve_or_create_category_id(conn, raw_category: str) -> int:
+    """Resolves a category ID by case-insensitive name, upserting missing categories safely."""
+    clean = (raw_category or "").strip() or "Other"
+    low = clean.lower()
+    cat_query = sqlalchemy.text("SELECT id FROM categories WHERE LOWER(name) = :name LIMIT 1")
+    cat_res = conn.execute(cat_query, {"name": low}).fetchone()
+    if cat_res:
+        return int(cat_res[0])
+    canonical = _CANONICAL_CATEGORY_NAMES.get(low, clean)
+    upsert_query = sqlalchemy.text(
+        "INSERT INTO categories (name) VALUES (:name) "
+        "ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id"
+    )
+    created = conn.execute(upsert_query, {"name": canonical}).fetchone()
+    return int(created[0]) if created else 5
+
+
 @app.post("/transactions")
 def create_transaction(payload: TransactionCreate):
     """Manually add a transaction to the database."""
+    validated_date = _parse_iso_date_str(payload.date)
+    if not validated_date:
+        raise HTTPException(status_code=400, detail="Transaction date is required (YYYY-MM-DD).")
+    raw_type = (payload.type or "EXPENSE").strip().upper()
+    if raw_type not in _VALID_TX_TYPES:
+        raise HTTPException(status_code=400, detail="Transaction type must be EXPENSE, INCOME, or TRANSFER.")
+
     db = DatabaseManager()
     try:
         with db.pool.begin() as conn:
-            is_transfer = payload.type.upper() == "TRANSFER" or payload.category.strip().lower() == "transfer"
-            tx_type = "TRANSFER" if is_transfer else payload.type.upper()
-            cat_name = "transfer" if is_transfer else payload.category.strip().lower()
-
-            cat_query = sqlalchemy.text("SELECT id FROM categories WHERE LOWER(name) = :name LIMIT 1")
-            cat_res = conn.execute(cat_query, {"name": cat_name}).fetchone()
-            cat_id = cat_res[0] if cat_res else 5
+            is_transfer = raw_type == "TRANSFER" or payload.category.strip().lower() == "transfer"
+            tx_type = "TRANSFER" if is_transfer else raw_type
+            cat_name = "Transfer" if is_transfer else (payload.category.strip() or "Other")
+            cat_id = _resolve_or_create_category_id(conn, cat_name)
 
             row_sig = compute_row_signature(
-                payload.date, payload.amount, payload.description, tx_type
+                validated_date, payload.amount, payload.description, tx_type
             )
 
             # Manual entries are user data: lock them so imports never overwrite them.
@@ -887,7 +946,7 @@ def create_transaction(payload: TransactionCreate):
                 RETURNING id
             """)
             new_id = conn.execute(ins_query, {
-                "date": payload.date,
+                "date": validated_date,
                 "amount": payload.amount,
                 "desc": payload.description,
                 "cat_id": cat_id,
@@ -898,14 +957,19 @@ def create_transaction(payload: TransactionCreate):
                 "utr_ref": utr_ref,
             }).fetchone()[0]
 
+        saved_month = validated_date[:7]
         if config.ENABLE_STATEMENT_RAG:
             from statement_rag import schedule_sync_after_mutation
-            schedule_sync_after_mutation(db.pool, transaction_ids=[new_id], months=[str(payload.date)[:7]])
+            schedule_sync_after_mutation(db.pool, transaction_ids=[new_id], months=[saved_month])
 
         return {
             "status": "success",
             "message": f"Transaction #{new_id} recorded successfully",
-            "id": new_id
+            "id": new_id,
+            "date": validated_date,
+            "month": saved_month,
+            "type": tx_type,
+            "category": _CANONICAL_CATEGORY_NAMES.get(cat_name.lower(), cat_name),
         }
     finally:
         db.close()
@@ -1116,7 +1180,7 @@ async def resolve_transaction_category(
 
 @app.put("/transactions/{transaction_id}")
 def update_transaction(transaction_id: int, payload: TransactionUpdate):
-    """Endpoint to update an existing transaction's clean title, category, and amount
+    """Endpoint to update an existing transaction's clean title, date, type, category, and amount
     while preserving the immutable raw bank narration and 12-digit UTR reference."""
     db = DatabaseManager()
     try:
@@ -1128,12 +1192,29 @@ def update_transaction(transaction_id: int, payload: TransactionUpdate):
         if not payload.reset_display_title and not title_input:
             raise HTTPException(status_code=400, detail="Title or description cannot be empty.")
 
-        with db.pool.begin() as conn:
-            cat_query = sqlalchemy.text("SELECT id FROM categories WHERE LOWER(name) = :name LIMIT 1")
-            cat_result = conn.execute(cat_query, {"name": payload.category.strip().lower()}).fetchone()
-            category_id = cat_result[0] if cat_result else 5
+        validated_date = _parse_iso_date_str(payload.date)
+        explicit_type: Optional[str] = None
+        if payload.type is not None and str(payload.type).strip():
+            cand_type = str(payload.type).strip().upper()
+            if cand_type not in _VALID_TX_TYPES:
+                raise HTTPException(status_code=400, detail="Transaction type must be EXPENSE, INCOME, or TRANSFER.")
+            explicit_type = cand_type
 
-            is_transfer = payload.category.strip().lower() == "transfer"
+        affected_months: set[str] = set()
+        with db.pool.begin() as conn:
+            if validated_date is not None:
+                prev_row = conn.execute(
+                    sqlalchemy.text("SELECT transaction_date FROM transactions WHERE id = :id"),
+                    {"id": transaction_id},
+                ).fetchone()
+                if prev_row and prev_row[0]:
+                    affected_months.add(str(prev_row[0])[:7])
+                affected_months.add(validated_date[:7])
+
+            is_transfer = (explicit_type == "TRANSFER") or (payload.category.strip().lower() == "transfer")
+            cat_name = "Transfer" if is_transfer else (payload.category.strip() or "Other")
+            category_id = _resolve_or_create_category_id(conn, cat_name)
+
             next_display_title = None if payload.reset_display_title else title_input
             # Preserve raw bank narration & UTRs in `description` whenever the existing row holds a
             # bank rail/alert/UTR (or when the caller explicitly edits `display_title`). For plain
@@ -1153,6 +1234,7 @@ def update_transaction(transaction_id: int, payload: TransactionUpdate):
                         THEN description
                         ELSE :fallback_desc
                     END,
+                    transaction_date = COALESCE(CAST(:new_date AS DATE), transaction_date),
                     utr_reference = COALESCE(NULLIF(TRIM(utr_reference), ''), :utr_ref),
                     category_id = :cat_id,
                     amount = :amount,
@@ -1162,16 +1244,19 @@ def update_transaction(transaction_id: int, payload: TransactionUpdate):
                     is_self_transfer = :is_transfer,
                     transaction_type = CASE 
                         WHEN :is_transfer THEN 'TRANSFER' 
+                        WHEN CAST(:explicit_type AS VARCHAR(20)) IS NOT NULL THEN CAST(:explicit_type AS VARCHAR(20))
                         WHEN transaction_type = 'TRANSFER' AND NOT :is_transfer THEN 'EXPENSE'
                         ELSE transaction_type 
                     END
                 WHERE id = :id
-                RETURNING transaction_type, description, display_title, utr_reference
+                RETURNING transaction_type, description, display_title, utr_reference, transaction_date
             """)
             result = conn.execute(update_query, {
                 "display_title": next_display_title,
                 "preserve_raw_only": preserve_raw_only,
                 "fallback_desc": title_input,
+                "new_date": validated_date,
+                "explicit_type": explicit_type,
                 "utr_ref": incoming_utr,
                 "cat_id": category_id,
                 "amount": payload.amount,
@@ -1181,7 +1266,7 @@ def update_transaction(transaction_id: int, payload: TransactionUpdate):
             updated_row = result.fetchone()
             if not updated_row:
                 raise HTTPException(status_code=404, detail=f"Transaction {transaction_id} not found")
-            resolved_type = updated_row[0] or ("TRANSFER" if is_transfer else "EXPENSE")
+            resolved_type = updated_row[0] or ("TRANSFER" if is_transfer else (explicit_type or "EXPENSE"))
             preserved_raw_desc = (
                 str(updated_row[1])
                 if len(updated_row) > 1 and updated_row[1]
@@ -1196,6 +1281,11 @@ def update_transaction(transaction_id: int, payload: TransactionUpdate):
                 str(updated_row[3]).strip()
                 if len(updated_row) > 3 and updated_row[3]
                 else extract_primary_utr(preserved_raw_desc)
+            )
+            saved_date = (
+                str(updated_row[4])[:10]
+                if len(updated_row) > 4 and updated_row[4]
+                else validated_date
             )
 
         # Closed-loop learning: anchor payee pattern to the preserved bank narration so renaming a
@@ -1235,10 +1325,16 @@ def update_transaction(transaction_id: int, payload: TransactionUpdate):
             sync_ids = [transaction_id]
             if isinstance(learned_rule, dict) and learned_rule.get("retroactively_updated_ids"):
                 sync_ids.extend(learned_rule["retroactively_updated_ids"])
-            schedule_sync_after_mutation(db.pool, transaction_ids=sync_ids)
+            if affected_months:
+                schedule_sync_after_mutation(db.pool, transaction_ids=sync_ids, months=sorted(affected_months))
+            else:
+                schedule_sync_after_mutation(db.pool, transaction_ids=sync_ids)
 
         return {
             "status": "success",
+            "date": saved_date,
+            "month": saved_date[:7] if saved_date else None,
+            "type": resolved_type,
             "display_title": saved_display_title,
             "raw_description": preserved_raw_desc,
             "utr_reference": saved_utr,

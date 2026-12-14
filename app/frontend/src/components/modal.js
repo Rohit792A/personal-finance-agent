@@ -39,6 +39,60 @@ const STANDARD_CATEGORIES = [
   'Other',
 ];
 
+const INCOME_CATEGORIES = new Set(['Paycheck', 'Bonus', 'Interest']);
+
+function getLocalTodayIso() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+/**
+ * Picks a sensible default YYYY-MM-DD date for the Add Transaction modal:
+ * - If the user is currently viewing a specific past/future month (e.g. '2026-11'),
+ *   defaults to the last day of that month ('2026-11-30') so entries land in the viewed month.
+ * - Otherwise (viewing 'ALL' or the current month), defaults to local today.
+ */
+function defaultDateForMonth(selectedMonth) {
+  const today = getLocalTodayIso();
+  if (typeof selectedMonth === 'string' && /^\d{4}-(?:0[1-9]|1[0-2])$/.test(selectedMonth)) {
+    if (selectedMonth === today.slice(0, 7)) return today;
+    const [yr, mo] = selectedMonth.split('-').map(Number);
+    const lastDay = new Date(yr, mo, 0).getDate();
+    return `${selectedMonth}-${String(lastDay).padStart(2, '0')}`;
+  }
+  return today;
+}
+
+function syncCategoryForType(typeSelect, categorySelect) {
+  if (!typeSelect || !categorySelect) return;
+  const txType = (typeSelect.value || 'EXPENSE').toUpperCase();
+  const currentCat = categorySelect.value || 'Food';
+  if (txType === 'INCOME') {
+    if (!INCOME_CATEGORIES.has(currentCat) && currentCat !== 'Other') {
+      categorySelect.value = 'Paycheck';
+    }
+  } else if (txType === 'TRANSFER') {
+    categorySelect.value = 'Transfer';
+  } else if (INCOME_CATEGORIES.has(currentCat) || currentCat === 'Transfer') {
+    categorySelect.value = 'Food';
+  }
+}
+
+function syncTypeForCategory(typeSelect, categorySelect) {
+  if (!typeSelect || !categorySelect) return;
+  const cat = categorySelect.value || '';
+  if (INCOME_CATEGORIES.has(cat)) {
+    typeSelect.value = 'INCOME';
+  } else if (cat === 'Transfer') {
+    typeSelect.value = 'TRANSFER';
+  } else if (typeSelect.value === 'TRANSFER') {
+    typeSelect.value = 'EXPENSE';
+  }
+}
+
 class EditTransactionModal {
   constructor() {
     this.modalEl = null;
@@ -130,6 +184,35 @@ class EditTransactionModal {
               UTR / Ref: <code id="modal-utr-val" class="font-mono text-indigo-300"></code>
             </div>
             <div id="modal-raw-narration" class="text-[11px] font-mono text-slate-400 break-all leading-relaxed"></div>
+          </div>
+
+          <!-- Date & Type -->
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label for="modal-date" class="block text-xs font-semibold uppercase tracking-wider text-slate-400 mb-1.5">
+                Date <span class="text-rose-400">*</span>
+              </label>
+              <input
+                type="date"
+                id="modal-date"
+                required
+                class="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent transition-all"
+              />
+            </div>
+            <div>
+              <label for="modal-type" class="block text-xs font-semibold uppercase tracking-wider text-slate-400 mb-1.5">
+                Type <span class="text-rose-400">*</span>
+              </label>
+              <select
+                id="modal-type"
+                required
+                class="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent transition-all"
+              >
+                <option value="EXPENSE">Expense</option>
+                <option value="INCOME">Income</option>
+                <option value="TRANSFER">Transfer</option>
+              </select>
+            </div>
           </div>
 
           <!-- Category -->
@@ -261,13 +344,18 @@ class EditTransactionModal {
         this._resetTitleRequested = false;
       });
     }
+
+    const editTypeSelect = this.modalEl.querySelector('#modal-type');
+    const editCategorySelect = this.modalEl.querySelector('#modal-category');
+    editTypeSelect?.addEventListener('change', () => syncCategoryForType(editTypeSelect, editCategorySelect));
+    editCategorySelect?.addEventListener('change', () => syncTypeForCategory(editTypeSelect, editCategorySelect));
   }
 
   /**
    * Open the edit modal with target transaction prefilled.
    * 
    * @param {Object} transaction
-   * @param {(data: { display_title?: string|null, reset_display_title?: boolean, category: string, amount: number }) => Promise<void>} onSave
+   * @param {(data: { display_title?: string|null, reset_display_title?: boolean, date?: string, type?: string, category: string, amount: number }) => Promise<void>} onSave
    */
   open(transaction, onSave) {
     this.currentTransaction = transaction;
@@ -276,6 +364,8 @@ class EditTransactionModal {
 
     const txIdSpan = this.modalEl.querySelector('#modal-tx-id');
     const descInput = this.modalEl.querySelector('#modal-desc');
+    const dateInput = this.modalEl.querySelector('#modal-date');
+    const typeSelect = this.modalEl.querySelector('#modal-type');
     const categorySelect = this.modalEl.querySelector('#modal-category');
     const amountInput = this.modalEl.querySelector('#modal-amount');
     const errorBanner = this.modalEl.querySelector('#modal-error');
@@ -294,6 +384,13 @@ class EditTransactionModal {
 
     txIdSpan.textContent = transaction.id;
     descInput.value = displayTitle || '';
+    if (dateInput) {
+      dateInput.value = String(transaction.date || '').slice(0, 10) || getLocalTodayIso();
+    }
+    if (typeSelect) {
+      const normalizedType = (transaction.type || 'EXPENSE').toUpperCase();
+      typeSelect.value = ['EXPENSE', 'INCOME', 'TRANSFER'].includes(normalizedType) ? normalizedType : 'EXPENSE';
+    }
     amountInput.value = transaction.amount !== undefined ? transaction.amount : '';
 
     if (resetBtn) {
@@ -409,11 +506,18 @@ class EditTransactionModal {
     e.preventDefault();
 
     const desc = this.modalEl.querySelector('#modal-desc').value.trim();
+    const dateVal = this.modalEl.querySelector('#modal-date')?.value || '';
+    const typeVal = this.modalEl.querySelector('#modal-type')?.value || '';
     const cat = this.modalEl.querySelector('#modal-category').value;
     const amt = parseFloat(this.modalEl.querySelector('#modal-amount').value);
 
     if (!desc && !this._resetTitleRequested) {
       this.showError('Title cannot be empty.');
+      return;
+    }
+
+    if (!dateVal) {
+      this.showError('Date cannot be empty.');
       return;
     }
 
@@ -428,6 +532,8 @@ class EditTransactionModal {
         await this.onSaveCallback({
           display_title: this._resetTitleRequested ? null : desc,
           reset_display_title: Boolean(this._resetTitleRequested),
+          date: dateVal,
+          type: typeVal || undefined,
           category: cat,
           amount: amt,
         });
@@ -529,6 +635,16 @@ class AddTransactionModal {
     this.modalEl.querySelector('#add-modal-close-btn').addEventListener('click', () => this.close());
     this.modalEl.querySelector('#add-modal-cancel-btn').addEventListener('click', () => this.close());
     this.modalEl.querySelector('#add-modal-backdrop').addEventListener('click', () => this.close());
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !this.modalEl.classList.contains('hidden')) {
+        this.close();
+      }
+    });
+
+    const addTypeSelect = this.modalEl.querySelector('#add-type');
+    const addCategorySelect = this.modalEl.querySelector('#add-category');
+    addTypeSelect?.addEventListener('change', () => syncCategoryForType(addTypeSelect, addCategorySelect));
+    addCategorySelect?.addEventListener('change', () => syncTypeForCategory(addTypeSelect, addCategorySelect));
 
     this.modalEl.querySelector('#add-transaction-form').addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -545,26 +661,49 @@ class AddTransactionModal {
         return;
       }
 
+      const saveBtn = this.modalEl.querySelector('#add-modal-save-btn');
+      const errBanner = this.modalEl.querySelector('#add-modal-error');
+      errBanner.classList.add('hidden');
+      if (saveBtn) {
+        saveBtn.disabled = true;
+        saveBtn.textContent = 'Saving...';
+      }
+
       try {
         if (this.onSaveCallback) {
           await this.onSaveCallback({ date, type, description: desc, category: cat, amount: amt });
         }
         this.close();
       } catch (error) {
-        const err = this.modalEl.querySelector('#add-modal-error');
-        err.textContent = error.message || 'Failed to save transaction.';
-        err.classList.remove('hidden');
+        errBanner.textContent = error.message || 'Failed to save transaction.';
+        errBanner.classList.remove('hidden');
+      } finally {
+        if (saveBtn) {
+          saveBtn.disabled = false;
+          saveBtn.textContent = 'Record Transaction';
+        }
       }
     });
   }
 
-  open(onSave) {
+  open(onSave, options = {}) {
     this.onSaveCallback = onSave;
     const dateInput = this.modalEl.querySelector('#add-date');
-    dateInput.value = new Date().toISOString().slice(0, 10);
+    const typeSelect = this.modalEl.querySelector('#add-type');
+    const categorySelect = this.modalEl.querySelector('#add-category');
+    const saveBtn = this.modalEl.querySelector('#add-modal-save-btn');
+
+    dateInput.value = defaultDateForMonth(options?.defaultMonth);
+    if (typeSelect) typeSelect.value = options?.defaultType || 'EXPENSE';
+    if (categorySelect) categorySelect.value = options?.defaultCategory || 'Food';
+    syncCategoryForType(typeSelect, categorySelect);
     this.modalEl.querySelector('#add-desc').value = '';
     this.modalEl.querySelector('#add-amount').value = '';
     this.modalEl.querySelector('#add-modal-error').classList.add('hidden');
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = 'Record Transaction';
+    }
 
     this.modalEl.classList.remove('hidden');
     requestAnimationFrame(() => {
