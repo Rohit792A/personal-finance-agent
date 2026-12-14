@@ -679,6 +679,8 @@ class LedgerMCPServer:
 
     def _tool_get_recent_transactions(self, limit: int = 20, category: Optional[str] = None) -> List[Dict[str, Any]]:
         """Handler for get_recent_transactions."""
+        from database import clean_display_title, extract_primary_utr
+
         safe_limit = min(max(1, int(limit)), 100)
         db = DatabaseManager()
         try:
@@ -686,7 +688,8 @@ class LedgerMCPServer:
                 if category and category.upper() != "ALL":
                     query = sqlalchemy.text("""
                         SELECT t.transaction_date, t.amount, t.description, t.transaction_type,
-                               COALESCE(c.name, 'Uncategorized') as category
+                               COALESCE(c.name, 'Uncategorized') as category,
+                               t.display_title, t.utr_reference
                         FROM transactions t
                         LEFT JOIN categories c ON t.category_id = c.id
                         WHERE LOWER(c.name) = LOWER(:cat)
@@ -697,7 +700,8 @@ class LedgerMCPServer:
                 else:
                     query = sqlalchemy.text("""
                         SELECT t.transaction_date, t.amount, t.description, t.transaction_type,
-                               COALESCE(c.name, 'Uncategorized') as category
+                               COALESCE(c.name, 'Uncategorized') as category,
+                               t.display_title, t.utr_reference
                         FROM transactions t
                         LEFT JOIN categories c ON t.category_id = c.id
                         ORDER BY t.transaction_date DESC, t.id DESC
@@ -708,7 +712,14 @@ class LedgerMCPServer:
             if df.empty:
                 return []
             df["transaction_date"] = df["transaction_date"].astype(str)
-            return df.to_dict(orient="records")
+            records = df.to_dict(orient="records")
+            for rec in records:
+                raw_desc = str(rec.get("description") or "")
+                custom = str(rec.get("display_title") or "").strip() if rec.get("display_title") else ""
+                rec["display_title"] = custom or clean_display_title(raw_desc) or raw_desc
+                stored_utr = str(rec.get("utr_reference") or "").strip() if rec.get("utr_reference") else ""
+                rec["utr_reference"] = stored_utr or extract_primary_utr(raw_desc)
+            return records
         finally:
             db.close()
 

@@ -12,6 +12,11 @@ export interface Transaction {
   date: string;
   amount: number;
   description: string;
+  raw_description?: string;
+  display_title?: string;
+  has_custom_title?: boolean;
+  utr_reference?: string | null;
+  payment_rail?: string | null;
   category: string;
   type: string;
   confidence?: number;
@@ -73,13 +78,32 @@ export async function getTransactions(params: TransactionQuery = {}): Promise<Tr
 
 export async function updateTransaction(
   id: Id | null | undefined,
-  payload: { description: string; category: string; amount: number | string },
+  payload: {
+    description?: string;
+    display_title?: string | null;
+    reset_display_title?: boolean;
+    category: string;
+    amount: number | string;
+  },
 ): Promise<unknown> {
   if (id === undefined || id === null) throw new Error('Transaction ID is required for update.');
   const amount = typeof payload.amount === 'number' ? payload.amount : parseFloat(payload.amount);
+  const body: Record<string, unknown> = {
+    category: payload.category,
+    amount: Number.isNaN(amount) ? 0 : amount,
+  };
+  if (payload.display_title !== undefined) {
+    body.display_title = payload.display_title;
+  }
+  if (payload.reset_display_title) {
+    body.reset_display_title = true;
+  }
+  if (payload.description !== undefined) {
+    body.description = payload.description;
+  }
   return apiClient(API_ENDPOINTS.TRANSACTION_BY_ID(id), {
     method: 'PUT',
-    body: { description: payload.description, category: payload.category, amount: Number.isNaN(amount) ? 0 : amount },
+    body,
   });
 }
 

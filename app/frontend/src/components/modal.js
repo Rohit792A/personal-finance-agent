@@ -3,7 +3,15 @@
  */
 
 import { escapeHtml } from '../utils/dom.js';
-import { formatCurrency, formatDate } from '../utils/formatters.js';
+import {
+  formatCurrency,
+  formatDate,
+  getTransactionDisplayTitle,
+  getTransactionRawNarration,
+  getTransactionUtr,
+  getTransactionRail,
+  getRailBadgeClass,
+} from '../utils/formatters.js';
 import {
   getTransactionClarification,
   fetchClarificationAudio,
@@ -79,18 +87,49 @@ class EditTransactionModal {
         </div>
 
         <form id="edit-transaction-form" class="space-y-4">
-          <!-- Description -->
+          <!-- Clean Title / Heading -->
           <div>
-            <label for="modal-desc" class="block text-xs font-semibold uppercase tracking-wider text-slate-400 mb-1.5">
-              Description <span class="text-rose-400">*</span>
-            </label>
+            <div class="flex items-center justify-between mb-1.5">
+              <label for="modal-desc" class="block text-xs font-semibold uppercase tracking-wider text-slate-400">
+                Title / Heading <span class="text-rose-400">*</span>
+              </label>
+              <button
+                id="modal-reset-title-btn"
+                type="button"
+                class="hidden text-[11px] font-medium text-indigo-400 hover:text-indigo-300 transition-colors cursor-pointer"
+              >
+                Reset to auto title
+              </button>
+            </div>
             <input
               type="text"
               id="modal-desc"
               required
               class="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-white placeholder-slate-500 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent transition-all"
-              placeholder="e.g. Whole Foods Market"
+              placeholder="e.g. Friends Party, Swiggy, House Rent"
             />
+            <p class="mt-1 text-[11px] text-slate-500">Friendly name shown in the ledger. Raw bank narration &amp; UTR stay safely preserved.</p>
+          </div>
+
+          <!-- Preserved Bank Narration & UTR (read-only hidden metadata) -->
+          <div id="modal-bank-meta" class="hidden rounded-xl bg-slate-950/80 border border-slate-800/90 p-3 space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-1.5">
+                <span class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Preserved Bank Reference</span>
+                <span id="modal-bank-rail" class="hidden inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase border"></span>
+              </div>
+              <button
+                id="modal-copy-utr-btn"
+                type="button"
+                class="hidden px-2 py-0.5 rounded text-[10px] font-medium bg-indigo-500/15 hover:bg-indigo-500/30 text-indigo-300 border border-indigo-500/30 transition-colors cursor-pointer"
+              >
+                Copy UTR
+              </button>
+            </div>
+            <div id="modal-utr-row" class="hidden text-xs text-slate-300">
+              UTR / Ref: <code id="modal-utr-val" class="font-mono text-indigo-300"></code>
+            </div>
+            <div id="modal-raw-narration" class="text-[11px] font-mono text-slate-400 break-all leading-relaxed"></div>
           </div>
 
           <!-- Category -->
@@ -182,27 +221,116 @@ class EditTransactionModal {
     });
 
     form.addEventListener('submit', (e) => this._handleSubmit(e));
+
+    const copyUtrBtn = this.modalEl.querySelector('#modal-copy-utr-btn');
+    if (copyUtrBtn) {
+      copyUtrBtn.addEventListener('click', async () => {
+        const utr = copyUtrBtn.getAttribute('data-utr') || '';
+        if (!utr) return;
+        try {
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(utr);
+          }
+          copyUtrBtn.textContent = 'Copied!';
+          setTimeout(() => {
+            copyUtrBtn.textContent = 'Copy UTR';
+          }, 1500);
+        } catch {
+          /* clipboard unavailable */
+        }
+      });
+    }
+
+    const resetBtn = this.modalEl.querySelector('#modal-reset-title-btn');
+    if (resetBtn) {
+      resetBtn.addEventListener('click', () => {
+        if (!this.currentTransaction) return;
+        this._resetTitleRequested = true;
+        const autoTitle = getTransactionDisplayTitle({
+          ...this.currentTransaction,
+          display_title: '',
+        });
+        this.modalEl.querySelector('#modal-desc').value = autoTitle;
+        resetBtn.classList.add('hidden');
+      });
+    }
+
+    const descField = this.modalEl.querySelector('#modal-desc');
+    if (descField) {
+      descField.addEventListener('input', () => {
+        this._resetTitleRequested = false;
+      });
+    }
   }
 
   /**
    * Open the edit modal with target transaction prefilled.
    * 
    * @param {Object} transaction
-   * @param {(data: { description: string, category: string, amount: number }) => Promise<void>} onSave
+   * @param {(data: { display_title?: string|null, reset_display_title?: boolean, category: string, amount: number }) => Promise<void>} onSave
    */
   open(transaction, onSave) {
     this.currentTransaction = transaction;
     this.onSaveCallback = onSave;
+    this._resetTitleRequested = false;
 
     const txIdSpan = this.modalEl.querySelector('#modal-tx-id');
     const descInput = this.modalEl.querySelector('#modal-desc');
     const categorySelect = this.modalEl.querySelector('#modal-category');
     const amountInput = this.modalEl.querySelector('#modal-amount');
     const errorBanner = this.modalEl.querySelector('#modal-error');
+    const bankMetaBox = this.modalEl.querySelector('#modal-bank-meta');
+    const bankRailEl = this.modalEl.querySelector('#modal-bank-rail');
+    const utrRowEl = this.modalEl.querySelector('#modal-utr-row');
+    const utrValEl = this.modalEl.querySelector('#modal-utr-val');
+    const copyUtrBtn = this.modalEl.querySelector('#modal-copy-utr-btn');
+    const rawNarrationEl = this.modalEl.querySelector('#modal-raw-narration');
+    const resetBtn = this.modalEl.querySelector('#modal-reset-title-btn');
+
+    const displayTitle = getTransactionDisplayTitle(transaction);
+    const rawNarration = getTransactionRawNarration(transaction);
+    const utrRef = getTransactionUtr(transaction);
+    const paymentRail = getTransactionRail(transaction);
 
     txIdSpan.textContent = transaction.id;
-    descInput.value = transaction.description || '';
+    descInput.value = displayTitle || '';
     amountInput.value = transaction.amount !== undefined ? transaction.amount : '';
+
+    if (resetBtn) {
+      resetBtn.classList.toggle('hidden', !transaction.has_custom_title);
+    }
+
+    const showBankMeta = Boolean(
+      utrRef || paymentRail || (rawNarration && rawNarration.toLowerCase() !== displayTitle.toLowerCase())
+    );
+    if (bankMetaBox) {
+      bankMetaBox.classList.toggle('hidden', !showBankMeta);
+      if (showBankMeta) {
+        if (bankRailEl) {
+          if (paymentRail) {
+            bankRailEl.textContent = paymentRail;
+            bankRailEl.className = `inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase border ${getRailBadgeClass(paymentRail)}`;
+          } else {
+            bankRailEl.className = 'hidden';
+          }
+        }
+        if (utrRowEl && utrValEl && copyUtrBtn) {
+          if (utrRef) {
+            utrValEl.textContent = utrRef;
+            utrRowEl.classList.remove('hidden');
+            copyUtrBtn.setAttribute('data-utr', utrRef);
+            copyUtrBtn.textContent = 'Copy UTR';
+            copyUtrBtn.classList.remove('hidden');
+          } else {
+            utrRowEl.classList.add('hidden');
+            copyUtrBtn.classList.add('hidden');
+          }
+        }
+        if (rawNarrationEl) {
+          rawNarrationEl.textContent = rawNarration;
+        }
+      }
+    }
 
     // Handle category selection
     const matchingOption = Array.from(categorySelect.options).find(
@@ -284,8 +412,8 @@ class EditTransactionModal {
     const cat = this.modalEl.querySelector('#modal-category').value;
     const amt = parseFloat(this.modalEl.querySelector('#modal-amount').value);
 
-    if (!desc) {
-      this.showError('Description cannot be empty.');
+    if (!desc && !this._resetTitleRequested) {
+      this.showError('Title cannot be empty.');
       return;
     }
 
@@ -298,7 +426,8 @@ class EditTransactionModal {
       this.setLoading(true);
       if (this.onSaveCallback) {
         await this.onSaveCallback({
-          description: desc,
+          display_title: this._resetTitleRequested ? null : desc,
+          reset_display_title: Boolean(this._resetTitleRequested),
           category: cat,
           amount: amt,
         });
@@ -854,9 +983,10 @@ class VoiceClarificationModal {
     this._resetState();
 
     // Populate transaction basic details
+    const cleanTitle = getTransactionDisplayTitle(tx);
     this.modalEl.querySelector('#voice-tx-date').textContent = formatDate(tx.date);
     this.modalEl.querySelector('#voice-tx-amount').textContent = formatCurrency(tx.amount);
-    this.modalEl.querySelector('#voice-tx-desc').textContent = tx.description || 'Transaction';
+    this.modalEl.querySelector('#voice-tx-desc').textContent = cleanTitle;
     this.modalEl.querySelector('#voice-tx-category').textContent = tx.category || 'Other';
 
     // Show modal
@@ -870,9 +1000,7 @@ class VoiceClarificationModal {
 
     const catDisp =
       tx.category && tx.category.toLowerCase() !== 'other' ? tx.category : 'Uncategorized';
-    const questionText = `I found a ${formatCurrency(tx.amount)} transaction for ${
-      tx.description || 'Transaction'
-    }. The current category is ${catDisp}, which needs clarification. What should I categorize this as?`;
+    const questionText = `I found a ${formatCurrency(tx.amount)} transaction for ${cleanTitle}. The current category is ${catDisp}, which needs clarification. What should I categorize this as?`;
 
     this.currentQuestionText = questionText;
     this.modalEl.querySelector('#voice-question-text').textContent = `"${questionText}"`;

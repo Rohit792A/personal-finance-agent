@@ -54,7 +54,13 @@ import sqlalchemy
 
 import config
 from auth import AuthUser, FirebaseAuthMiddleware
-from database import DatabaseManager, compute_row_signature
+from database import (
+    DatabaseManager,
+    clean_display_title,
+    compute_row_signature,
+    extract_payment_rail,
+    extract_primary_utr,
+)
 from exceptions import PasswordRequiredError
 from voice_agent import VoiceAgent
 import statement_store
@@ -219,7 +225,9 @@ def ai_quota(feature: str):
 
 
 class TransactionUpdate(BaseModel):
-    description: str
+    description: Optional[str] = None
+    display_title: Optional[str] = None
+    reset_display_title: bool = False
     category: str
     amount: float
 
@@ -227,6 +235,7 @@ class TransactionUpdate(BaseModel):
 class TransactionCreate(BaseModel):
     date: str = Field(..., description="Date formatted as YYYY-MM-DD")
     description: str
+    display_title: Optional[str] = None
     category: str
     amount: float
     type: str = Field("EXPENSE", description="EXPENSE, INCOME, or TRANSFER")
@@ -764,7 +773,12 @@ def get_transactions(
                 params["category"] = category.strip().lower()
 
             if search and search.strip():
-                where_clauses.append("(LOWER(t.description) LIKE :search OR LOWER(c.name) LIKE :search)")
+                where_clauses.append(
+                    "(LOWER(COALESCE(t.display_title, '')) LIKE :search "
+                    "OR LOWER(t.description) LIKE :search "
+                    "OR LOWER(COALESCE(t.utr_reference, '')) LIKE :search "
+                    "OR LOWER(c.name) LIKE :search)"
+                )
                 params["search"] = f"%{search.strip().lower()}%"
 
             if requires_review is not None:
@@ -778,7 +792,7 @@ def get_transactions(
             order_columns = {
                 "date": "t.transaction_date",
                 "amount": "t.amount",
-                "description": "t.description",
+                "description": "COALESCE(NULLIF(TRIM(t.display_title), ''), t.description)",
                 "category": "c.name",
                 "confidence": "t.ai_confidence_score",
                 "id": "t.id",
@@ -789,7 +803,11 @@ def get_transactions(
             sort_dir = "ASC" if order_dir.lower() == "asc" else "DESC"
 
             query = sqlalchemy.text(f"""
-                SELECT t.id, t.transaction_date, t.amount, t.description, COALESCE(c.name, 'Uncategorized') as category, t.transaction_type, t.ai_confidence_score, t.requires_human_review, COALESCE(t.is_self_transfer, FALSE) as is_self_transfer
+                SELECT t.id, t.transaction_date, t.amount, t.description,
+                       COALESCE(c.name, 'Uncategorized') as category,
+                       t.transaction_type, t.ai_confidence_score, t.requires_human_review,
+                       COALESCE(t.is_self_transfer, FALSE) as is_self_transfer,
+                       t.display_title, t.utr_reference
                 FROM transactions t
                 LEFT JOIN categories c ON t.category_id = c.id
                 {where_sql}
@@ -802,11 +820,21 @@ def get_transactions(
             for row in result:
                 is_transfer = bool(row[8]) or (str(row[5]).upper() == "TRANSFER") or (str(row[4]).lower() == "transfer")
                 tx_type = "TRANSFER" if is_transfer else str(row[5])
+                raw_desc = str(row[3] or "")
+                custom_title = str(row[9] or "").strip() if len(row) > 9 and row[9] else ""
+                stored_utr = str(row[10] or "").strip() if len(row) > 10 and row[10] else ""
+                utr_ref = stored_utr or extract_primary_utr(raw_desc)
+                resolved_title = custom_title or clean_display_title(raw_desc) or raw_desc
                 transactions.append({
                     "id": row[0],
                     "date": str(row[1]),
                     "amount": float(row[2]),
-                    "description": row[3],
+                    "description": raw_desc,
+                    "raw_description": raw_desc,
+                    "display_title": resolved_title,
+                    "has_custom_title": bool(custom_title),
+                    "utr_reference": utr_ref,
+                    "payment_rail": extract_payment_rail(raw_desc),
                     "category": row[4],
                     "type": tx_type,
                     "confidence": float(row[6]) if row[6] is not None else 100.0,
@@ -838,11 +866,14 @@ def create_transaction(payload: TransactionCreate):
             )
 
             # Manual entries are user data: lock them so imports never overwrite them.
+            clean_title = (payload.display_title or payload.description or "").strip() or None
+            utr_ref = extract_primary_utr(payload.description)
             ins_query = sqlalchemy.text("""
                 INSERT INTO transactions (
-                    transaction_date, amount, description, category_id, transaction_type, ai_confidence_score, is_self_transfer, row_signature, requires_human_review, user_locked
+                    transaction_date, amount, description, category_id, transaction_type, ai_confidence_score,
+                    is_self_transfer, row_signature, requires_human_review, user_locked, display_title, utr_reference
                 )
-                VALUES (:date, :amount, :desc, :cat_id, :type, 100.0, :is_transfer, :sig, false, true)
+                VALUES (:date, :amount, :desc, :cat_id, :type, 100.0, :is_transfer, :sig, false, true, :display_title, :utr_ref)
                 ON CONFLICT (row_signature) DO UPDATE
                 SET amount = EXCLUDED.amount,
                     category_id = EXCLUDED.category_id,
@@ -850,7 +881,9 @@ def create_transaction(payload: TransactionCreate):
                     is_self_transfer = EXCLUDED.is_self_transfer,
                     requires_human_review = FALSE,
                     ai_confidence_score = 100.0,
-                    user_locked = TRUE
+                    user_locked = TRUE,
+                    display_title = COALESCE(EXCLUDED.display_title, transactions.display_title),
+                    utr_reference = COALESCE(EXCLUDED.utr_reference, transactions.utr_reference)
                 RETURNING id
             """)
             new_id = conn.execute(ins_query, {
@@ -860,7 +893,9 @@ def create_transaction(payload: TransactionCreate):
                 "cat_id": cat_id,
                 "type": tx_type,
                 "is_transfer": is_transfer,
-                "sig": row_sig
+                "sig": row_sig,
+                "display_title": clean_title,
+                "utr_ref": utr_ref,
             }).fetchone()[0]
 
         if config.ENABLE_STATEMENT_RAG:
@@ -1081,21 +1116,44 @@ async def resolve_transaction_category(
 
 @app.put("/transactions/{transaction_id}")
 def update_transaction(transaction_id: int, payload: TransactionUpdate):
-    """Endpoint to update an existing transaction's description, category, and amount."""
+    """Endpoint to update an existing transaction's clean title, category, and amount
+    while preserving the immutable raw bank narration and 12-digit UTR reference."""
     db = DatabaseManager()
     try:
+        title_input = (
+            payload.display_title.strip()
+            if payload.display_title is not None
+            else (payload.description.strip() if payload.description is not None else "")
+        )
+        if not payload.reset_display_title and not title_input:
+            raise HTTPException(status_code=400, detail="Title or description cannot be empty.")
+
         with db.pool.begin() as conn:
             cat_query = sqlalchemy.text("SELECT id FROM categories WHERE LOWER(name) = :name LIMIT 1")
             cat_result = conn.execute(cat_query, {"name": payload.category.strip().lower()}).fetchone()
             category_id = cat_result[0] if cat_result else 5
 
             is_transfer = payload.category.strip().lower() == "transfer"
+            next_display_title = None if payload.reset_display_title else title_input
+            # Preserve raw bank narration & UTRs in `description` whenever the existing row holds a
+            # bank rail/alert/UTR (or when the caller explicitly edits `display_title`). For plain
+            # manual entries without bank metadata, keep `description` aligned with the new title.
+            preserve_raw_only = bool(payload.reset_display_title or payload.display_title is not None)
+            incoming_utr = extract_primary_utr(payload.description or "")
 
             # A user edit means the row is verified: clear the flag, set full confidence,
             # and lock it so imports and reconciliation never overwrite the correction.
             update_query = sqlalchemy.text("""
                 UPDATE transactions
-                SET description = :desc,
+                SET display_title = :display_title,
+                    description = CASE
+                        WHEN :preserve_raw_only THEN description
+                        WHEN description ~ '[0-9]{12}'
+                          OR description ~* '(^\\[|^(UPI|IMPS|NEFT|RTGS|POS|PCD|ACH|NACH|ECS|ATM)[/\\-\\s]|\\(Ref:)'
+                        THEN description
+                        ELSE :fallback_desc
+                    END,
+                    utr_reference = COALESCE(NULLIF(TRIM(utr_reference), ''), :utr_ref),
                     category_id = :cat_id,
                     amount = :amount,
                     requires_human_review = FALSE,
@@ -1108,10 +1166,13 @@ def update_transaction(transaction_id: int, payload: TransactionUpdate):
                         ELSE transaction_type 
                     END
                 WHERE id = :id
-                RETURNING transaction_type
+                RETURNING transaction_type, description, display_title, utr_reference
             """)
             result = conn.execute(update_query, {
-                "desc": payload.description,
+                "display_title": next_display_title,
+                "preserve_raw_only": preserve_raw_only,
+                "fallback_desc": title_input,
+                "utr_ref": incoming_utr,
                 "cat_id": category_id,
                 "amount": payload.amount,
                 "is_transfer": is_transfer,
@@ -1121,13 +1182,29 @@ def update_transaction(transaction_id: int, payload: TransactionUpdate):
             if not updated_row:
                 raise HTTPException(status_code=404, detail=f"Transaction {transaction_id} not found")
             resolved_type = updated_row[0] or ("TRANSFER" if is_transfer else "EXPENSE")
+            preserved_raw_desc = (
+                str(updated_row[1])
+                if len(updated_row) > 1 and updated_row[1]
+                else (payload.description or title_input)
+            )
+            saved_display_title = (
+                str(updated_row[2]).strip()
+                if len(updated_row) > 2 and updated_row[2]
+                else (clean_display_title(preserved_raw_desc) or preserved_raw_desc)
+            )
+            saved_utr = (
+                str(updated_row[3]).strip()
+                if len(updated_row) > 3 and updated_row[3]
+                else extract_primary_utr(preserved_raw_desc)
+            )
 
-        # Closed-loop learning: persist payee pattern to `learned_rules` on manual UI edit
+        # Closed-loop learning: anchor payee pattern to the preserved bank narration so renaming a
+        # row to a one-off note like "Friends Party" doesn't pollute bank narration rules.
         learned_rule = None
         clean_cat = (payload.category or "").strip()
         if clean_cat and clean_cat.lower() not in ("other", "uncategorized"):
             try:
-                pattern = VoiceAgent.extract_payee_pattern(payload.description)
+                pattern = VoiceAgent.extract_payee_pattern(preserved_raw_desc)
                 if pattern and len(pattern) >= 2:
                     learned_rule = db.save_learned_rule(
                         pattern=pattern,
@@ -1162,6 +1239,9 @@ def update_transaction(transaction_id: int, payload: TransactionUpdate):
 
         return {
             "status": "success",
+            "display_title": saved_display_title,
+            "raw_description": preserved_raw_desc,
+            "utr_reference": saved_utr,
             "learned_rule": learned_rule,
             "message": f"Transaction #{transaction_id} updated successfully"
         }

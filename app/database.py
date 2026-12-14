@@ -118,7 +118,57 @@ _BANK_STOPWORDS = {
 }
 
 _REFERENCE_NUMBER = re.compile(r"(?<!\d)\d{12}(?!\d)")
+_EXPLICIT_REF_NUMBER = re.compile(
+    r"(?:ref(?:\s*no\.?)?|utr|rrn|upi[-\s]?ref|chq/ref)\s*[:#\-]?\s*(?:upi[-/])?(\d{12})\b",
+    re.IGNORECASE,
+)
 _GENERIC_CATEGORIES = {"", "?", "other", "others", "uncategorized", "uncategorised"}
+
+_BANK_CODE_TOKENS = frozenset({
+    "hdfc", "sbin", "icic", "utib", "kkbk", "yesb", "pytm", "fdrl", "barb", "cnrb",
+    "punb", "idfb", "indb", "airp", "ubin", "ioba", "bkid", "mahb", "cbin", "karb",
+    "kvbl", "srcb", "ratn", "scbl", "hsbc", "citi", "dbss", "ibkl", "csbk", "dcbl",
+    "dlxb", "esfb", "finf", "jaka", "jiop", "ntbl", "orbc", "psib", "sib", "sibl",
+    "tmbl", "ucba", "ujvn", "viib", "abhy", "alla", "andb", "corp", "synd",
+})
+_RAIL_NOISE_TOKENS = frozenset({
+    "upi", "imps", "neft", "rtgs", "ach", "nach", "ecs", "pos", "pcd", "atm", "wdl",
+    "dr", "cr", "d", "c", "p2a", "p2p", "p2m", "in", "out", "mb", "inb", "trf",
+    "tfr", "tx", "txn", "transfer", "to transfer", "by transfer", "wdl tfr", "dep tfr",
+})
+_GENERIC_REMARK_TOKENS = frozenset({
+    "payment", "payment from phonepe", "payment from gpay", "payment from paytm",
+    "sent via upi", "paid via upi", "sent using paytm upi", "upi", "upi transaction",
+    "upi payment", "pay", "paid", "ok", "na", "n/a", "none", "nil", "null", "others",
+    "other", "transfer", "fund transfer", "mobile banking", "internet banking",
+    "verify", "collect", "mandate", "autopay", "imps", "neft", "rtgs", "p2a", "p2p",
+    "p2m", "dr", "cr", "in", "out", "merchant", "purchase", "bill", "billpay",
+    "payment on cred", "payment from amazon pay", "upi lite",
+})
+_KEEP_UPPER_ACRONYMS = frozenset({
+    "hdfc", "sbi", "icici", "upi", "atm", "btm", "hsr", "bmrcl", "emi", "sip", "nps",
+    "ppf", "lic", "irctc", "bescom", "bwssb", "act", "llp", "hp",
+    "bpcl", "iocl", "kfc", "tv", "ac", "pg", "bhk", "gst", "tds", "pan", "tpsl",
+    "nach", "ecs", "imps", "neft", "rtgs", "fd", "rd", "td", "mf", "nse", "bse",
+    "amc", "ola", "bb", "blr", "del", "bom", "hyd", "maa", "cc", "dc", "epf", "pf",
+    "bbps", "kseb", "mseb", "bses", "ndpl", "tneb", "slv",
+})
+_IFSC_CODE_RE = re.compile(r"^[A-Z]{4}0[A-Z0-9]{6}$")
+_MASKED_NUM_RE = re.compile(r"^(?:[Xx*]{2,}\d{2,6}|\d{2,6}[Xx*]{2,}\d{2,6}|[Xx*]{4,})$")
+_VPA_HANDLE_RE = re.compile(r"^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+$")
+_QR_VPA_LOCAL_RE = re.compile(
+    r"^(?:paytmqr\d+|q\d{5,}|bharatpe[._-]?\d+|gpay[-._]?\d+|phonepe[._-]?\d+|merchant\d+|pos\d+|ez\d+|\d{6,})$",
+    re.IGNORECASE,
+)
+_BRACKET_TAG_RE = re.compile(r"\[[^\]]*\]")
+_TRAILING_REF_RE = re.compile(
+    r"\s*(?:\(?\b(?:ref(?:\s*no\.?)?|utr|rrn|chq/?ref)\s*[:#\-]?\s*[A-Za-z0-9/\-]+\)?)\s*$",
+    re.IGNORECASE,
+)
+_BALANCE_MARKER_RE = re.compile(
+    r"^(?:prev(?:ious|ous)?\s+balance|opening\s+balance|initial\s+balance|balance\s+b/?f|month\s+end\s+balance|closing\s+balance)",
+    re.IGNORECASE,
+)
 
 
 class FileAlreadyImported(Exception):
@@ -139,6 +189,262 @@ def extract_reference_numbers(text: str) -> set[str]:
     (DEC-034; the duplicate cleanup uses the same rule, DEC-032).
     """
     return set(_REFERENCE_NUMBER.findall(str(text or "")))
+
+
+def extract_primary_utr(text: str) -> str | None:
+    """Extracts the primary 12-digit UPI/IMPS/NEFT UTR reference number, if present."""
+    raw = str(text or "")
+    if not raw:
+        return None
+    explicit = _EXPLICIT_REF_NUMBER.search(raw)
+    if explicit:
+        return explicit.group(1)
+    first = _REFERENCE_NUMBER.search(raw)
+    return first.group(0) if first else None
+
+
+def extract_payment_rail(text: str) -> str | None:
+    """Identifies the payment rail/channel (UPI, IMPS, NEFT, RTGS, POS, ATM, ACH, CARD, SWEEP, INT)."""
+    raw = _BRACKET_TAG_RE.sub(" ", str(text or "")).strip()
+    if not raw:
+        return None
+    upper = raw.upper()
+    if re.search(r"\bUPI\b|(?<!\w)VPA\b", upper) or _VPA_HANDLE_RE.search(raw):
+        return "UPI"
+    if re.search(r"\bIMPS\b", upper):
+        return "IMPS"
+    if re.search(r"\bNEFT\b", upper):
+        return "NEFT"
+    if re.search(r"\bRTGS\b", upper):
+        return "RTGS"
+    if re.search(r"\bATM\s*WDL\b|\bATM\b", upper):
+        return "ATM"
+    if re.match(r"^(?:POS|PCD)\b", upper) or re.search(r"\bPOS\s+\d", upper):
+        return "POS"
+    if re.search(r"\b(?:ACH|NACH|ECS)\b", upper):
+        return "ACH"
+    if re.search(r"\b(?:CREDIT\s+CARD|DEBIT\s+CARD|SPENT\s+ON\s+CARD|CARD\s+[X*\d]{4,})\b", upper):
+        return "CARD"
+    if re.search(r"\bINT\.?\s*PD\b|\bINTEREST\s+(?:CREDIT|PAID)\b", upper):
+        return "INT"
+    if re.search(r"\bSWEEP\s+TRF\b|\bACTIVMONEY\b|\bAUTO\s*SWEEP\b|\bTD\s+CLOSURE\b", upper):
+        return "SWEEP"
+    return None
+
+
+def _smart_title_case(text: str) -> str:
+    """Applies readable title casing to uppercase bank strings while preserving acronyms and mixed case."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if not cleaned:
+        return ""
+    # Preserve user-authored mixed case (e.g., "Friends Party", "iCloud Storage")
+    has_upper = any(c.isupper() for c in cleaned)
+    has_lower = any(c.islower() for c in cleaned)
+    if has_upper and has_lower:
+        return cleaned
+
+    words = []
+    for tok in cleaned.split(" "):
+        low = tok.lower()
+        alnum = re.sub(r"[^a-z0-9]", "", low)
+        if alnum in _KEEP_UPPER_ACRONYMS:
+            words.append(tok.upper())
+        elif len(alnum) == 1 and alnum.isalpha():
+            words.append(tok.upper())
+        else:
+            words.append(tok[:1].upper() + tok[1:].lower() if tok else tok)
+    return " ".join(words)
+
+
+def _clean_vpa_to_name(vpa: str) -> str:
+    """Converts a human-readable VPA like 'swiggy.stores@ybl' into 'Swiggy Stores' (skips QR IDs)."""
+    local = (vpa or "").split("@", 1)[0].strip()
+    if not local or _QR_VPA_LOCAL_RE.match(local):
+        return ""
+    # Drop trailing digit suffixes like "lakshmamma.k1979" -> "lakshmamma k"
+    local = re.sub(r"\d{3,}$", "", local)
+    local = re.sub(r"[._\-+]+", " ", local)
+    local = re.sub(r"\s+", " ", local).strip()
+    if len(re.findall(r"[A-Za-z]", local)) < 3:
+        return ""
+    return _smart_title_case(local)
+
+
+def clean_display_title(raw_description: str, max_len: int = 90) -> str:
+    """Derives a concise, human-readable heading from raw bank narration without mutating it.
+
+    Examples:
+    - 'UPI/DR/692650477924/SRI LAKSHMI TEA STALL/PYTM/paytmqr...@paytm/UPI' -> 'Sri Lakshmi Tea Stall'
+    - 'UPI/DR/619708008359/LAKSHMAMMA K/UTIB/lakshmamma...@okaxis/Salary Nov' -> 'Lakshmamma K · Salary Nov'
+    - 'POS 4521XXXXXXXX1234 CULTFIT CUREFIT HEALTHCARE' -> 'Cultfit Curefit Healthcare'
+    - 'NEFT CR-HDFC0000001-ACME TECHNOLOGIES PVT LTD-SALARY OCT 2026' -> 'Acme Technologies Pvt Ltd · Salary Oct 2026'
+    - 'Friends Party' -> 'Friends Party'
+    """
+    raw = re.sub(r"\s+", " ", str(raw_description or "")).strip()
+    if not raw:
+        return ""
+    if _BALANCE_MARKER_RE.match(raw):
+        return raw[:max_len]
+
+    # Strip trailing "(Ref: ...)" / "(UTR: ...)" before checking combined Excel + Bank prefixes.
+    raw_no_ref = raw
+    while True:
+        stripped_ref = _TRAILING_REF_RE.sub("", raw_no_ref).strip()
+        if stripped_ref == raw_no_ref:
+            break
+        raw_no_ref = stripped_ref
+
+    # If Excel/manual human label was prepended ahead of a bank narration (combine_excel_and_bank_description),
+    # prefer that concise human label directly (only when the narration does NOT already start with a rail/tag).
+    if not re.match(r"^(?:\[|(?:UPI|IMPS|NEFT|RTGS|ACH|NACH|ECS|POS|PCD|ATM)\b)", raw_no_ref, re.IGNORECASE):
+        prefix_match = re.match(
+            r"^(.+?)\s+(?:\[[^\]]*(?:statement|alert)\]|(?:UPI|IMPS|NEFT|RTGS|ACH|POS|PCD)[/\-\s])",
+            raw_no_ref,
+            re.IGNORECASE,
+        )
+        if prefix_match:
+            prefix = prefix_match.group(1).strip(" -|/:")
+            prefix_low = prefix.lower()
+            if (
+                len(re.findall(r"[A-Za-z]", prefix)) >= 3
+                and prefix_low not in _RAIL_NOISE_TOKENS
+                and not re.match(r"^(?:to|by|wdl|dep)\s+(?:transfer|tfr|trf)\b", prefix_low)
+                and not _BRACKET_TAG_RE.search(prefix)
+                and not re.match(r"^rs\.?\s*[\d,]+", prefix_low)
+            ):
+                return _smart_title_case(prefix)[:max_len]
+
+    # Strip bracket tags like "[HDFC Alert]", "[Kotak Statement]"
+    text = _BRACKET_TAG_RE.sub(" ", raw_no_ref)
+    text = re.sub(r"\s+", " ", text).strip(" -|/:")
+    if not text:
+        return raw[:max_len]
+
+    # Bank system rows (interest, sweeps, FD/TD closures)
+    if re.match(r"^int\.?\s*pd\b|^interest\s+(?:credit|paid)\b", text, re.IGNORECASE):
+        return "Bank Interest"
+    if re.search(r"\bactivmoney\b", text, re.IGNORECASE):
+        return "ActivMoney Sweep"
+    if re.match(r"^(?:auto\s*)?sweep\s+trf\b", text, re.IGNORECASE):
+        return "Auto Sweep Transfer"
+    if re.match(r"^(?:td|fd)\s+closure\b", text, re.IGNORECASE):
+        return "Fixed Deposit Closure"
+
+    # Gmail / SMS alert sentences ("Rs.450.00 debited from A/c XX1234 to VPA swiggy@axisbank ...")
+    if re.search(r"\b(?:rs\.?|inr)\s*[\d,]+(?:\.\d+)?\b", text, re.IGNORECASE) and re.search(
+        r"\b(?:debited|credited|spent|withdrawn|paid|received)\b", text, re.IGNORECASE
+    ):
+        for alert_pat in (
+            r"\bto\s+vpa\s+(.+?)(?:\s+on\s+\d|\s+via\b|\s+ref\b|\s+upi\b|\s+info\b|\(|$)",
+            r"\bat\s+(.+?)(?:\s+on\s+\d|\s+via\b|\s+ref\b|\s+upi\b|\s+info\b|\(|$)",
+            r"\b(?:to|by|from)\s+(?!a/?c\b|account\b|card\b)(.+?)(?:\s+on\s+\d|\s+via\b|\s+ref\b|\s+upi\b|\s+info\b|\(|$)",
+        ):
+            at_match = re.search(alert_pat, text, re.IGNORECASE)
+            if not at_match:
+                continue
+            target = at_match.group(1).strip(" .,-:;")
+            if "@" in target:
+                vpa_tok = target.split()[0]
+                vpa_name = _clean_vpa_to_name(vpa_tok)
+                if vpa_name:
+                    return vpa_name[:max_len]
+            elif len(re.findall(r"[A-Za-z]", target)) >= 3:
+                return _smart_title_case(target)[:max_len]
+
+    # Strip SBI transfer wrappers
+    text = re.sub(r"^(?:TO|BY)\s+TRANSFER\s*[-:/]\s*", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"^(?:WDL|DEP)\s+TFR\s*[-:/]?\s*", "", text, flags=re.IGNORECASE)
+
+    # POS / Card terminal rows ("POS 4521XXXXXXXX1234 CULTFIT CUREFIT HEALTHCARE")
+    pos_match = re.match(r"^(?:POS|PCD)\s+(?:[A-Za-z0-9*X]{4,20}\s+)?(.+)$", text, re.IGNORECASE)
+    if pos_match:
+        merchant = pos_match.group(1).strip()
+        merchant = re.sub(r"^(?:PAYU|RAZORPAY|BILLDESK|CCA|CASHFREE|INSTAMOJO)\*", "", merchant, flags=re.IGNORECASE)
+        merchant = re.sub(r"\s*\b\d{6,}\b\s*", " ", merchant).strip(" -/|*")
+        if len(re.findall(r"[A-Za-z]", merchant)) >= 2:
+            return _smart_title_case(merchant)[:max_len]
+
+    # ATM withdrawals ("ATM WDL/HDFC ATM BTM LAYOUT/183601")
+    atm_match = re.match(r"^ATM(?:\s+WDL)?[/\-\s]+(.+)$", text, re.IGNORECASE)
+    if atm_match:
+        atm_parts = [
+            p.strip() for p in re.split(r"[/\-]+", atm_match.group(1))
+            if p.strip() and not re.fullmatch(r"\d+", p.strip())
+        ]
+        if atm_parts:
+            return _smart_title_case(" ".join(atm_parts[:2]))[:max_len]
+        return "ATM Cash Withdrawal"
+
+    # ACH / NACH / ECS mandates ("ACH D- TPSL MANDATE COLLECTION")
+    ach_match = re.match(r"^(?:ACH|NACH|ECS)\s*(?:[DC]|DR|CR)?\s*[-/:]+\s*(.+)$", text, re.IGNORECASE)
+    if ach_match:
+        body = re.sub(r"\b\d{6,}\b", " ", ach_match.group(1)).strip(" -/:")
+        if len(re.findall(r"[A-Za-z]", body)) >= 2:
+            return _smart_title_case(body)[:max_len]
+
+    # Structured rail narrations (UPI/..., UPI-..., IMPS/..., NEFT..., RTGS...)
+    if re.match(r"^(?:UPI|IMPS|NEFT|RTGS)\b", text, re.IGNORECASE):
+        if "/" in text:
+            parts = [p.strip() for p in text.split("/") if p.strip()]
+        elif "*" in text:
+            parts = [p.strip() for p in text.split("*") if p.strip()]
+        elif "-" in text:
+            parts = [p.strip() for p in text.split("-") if p.strip()]
+        else:
+            parts = [text]
+
+        # Handle combined header like "NEFT CR" in parts[0]
+        meaningful: list[str] = []
+        vpa_fallback = ""
+        for part in parts:
+            # Strip trailing standalone digits or ref chunks inside a part
+            p_clean = re.sub(r"\s+", " ", part).strip(" -:,;")
+            if not p_clean:
+                continue
+            p_low = p_clean.lower()
+            p_upper = p_clean.upper()
+
+            # Drop rail prefixes ("NEFT CR", "UPI", "DR", "P2A", etc.)
+            if p_low in _RAIL_NOISE_TOKENS or re.fullmatch(r"(?:upi|imps|neft|rtgs)(?:\s+(?:dr|cr|in|out|p2a|p2p|p2m))?", p_low):
+                continue
+            # Drop bank codes & IFSC codes
+            if p_low in _BANK_CODE_TOKENS or _IFSC_CODE_RE.match(p_upper):
+                continue
+            # Drop pure numbers, long digit refs, or masked card/account numbers
+            if re.fullmatch(r"\d+", p_clean) or _MASKED_NUM_RE.match(p_clean):
+                continue
+            # Handle VPA handles separately (use only as fallback if no merchant name exists)
+            if _VPA_HANDLE_RE.match(p_clean):
+                if not vpa_fallback:
+                    vpa_fallback = _clean_vpa_to_name(p_clean)
+                continue
+            # Drop generic remarks ("Payment", "UPI", "Sent via UPI", "Payment from PhonePe")
+            if p_low in _GENERIC_REMARK_TOKENS:
+                continue
+            # Drop embedded UTR/numeric-only remnants
+            p_no_refs = re.sub(r"\b\d{9,}\b", "", p_clean).strip(" -:,;")
+            if len(re.findall(r"[A-Za-z]", p_no_refs)) < 2:
+                continue
+            # Avoid duplicate consecutive tokens (case-insensitive)
+            if any(existing.lower() == p_no_refs.lower() for existing in meaningful):
+                continue
+            meaningful.append(p_no_refs)
+
+        if meaningful:
+            primary = _smart_title_case(meaningful[0])
+            if len(meaningful) >= 2:
+                remark = _smart_title_case(meaningful[1])
+                if remark.lower() not in primary.lower() and len(primary) + len(remark) + 3 <= max_len:
+                    return f"{primary} · {remark}"[:max_len]
+            return primary[:max_len]
+        if vpa_fallback:
+            return vpa_fallback[:max_len]
+
+    # Plain human/manual description (e.g., "Friends Party", "House Rent")
+    cleaned_plain = re.sub(r"\b\d{12}\b", "", text).strip(" -/|:")
+    if len(re.findall(r"[A-Za-z]", cleaned_plain)) >= 2:
+        return _smart_title_case(cleaned_plain)[:max_len]
+    return text[:max_len]
 
 
 def is_alert_description(text: str) -> bool:
@@ -508,7 +814,9 @@ class DatabaseManager:
                         row_signature VARCHAR(64) NOT NULL UNIQUE,
                         requires_human_review BOOLEAN DEFAULT FALSE,
                         created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-                        user_locked BOOLEAN NOT NULL DEFAULT FALSE
+                        user_locked BOOLEAN NOT NULL DEFAULT FALSE,
+                        display_title TEXT,
+                        utr_reference VARCHAR(32)
                     );
                 """))
                 conn.execute(sqlalchemy.text("""
@@ -616,6 +924,23 @@ class DatabaseManager:
                 conn.execute(sqlalchemy.text("""
                     ALTER TABLE transactions
                     ADD COLUMN IF NOT EXISTS user_locked BOOLEAN NOT NULL DEFAULT FALSE;
+                """))
+                # Clean user-facing title & extracted 12-digit UTR reference (DEC-084):
+                # `description` remains the immutable raw bank narration for dedupe/reconciliation/audit,
+                # while `display_title` holds optional user-friendly headings (e.g. "Friends Party")
+                # and `utr_reference` stores the indexed 12-digit UPI/IMPS/NEFT reference.
+                conn.execute(sqlalchemy.text("""
+                    ALTER TABLE transactions
+                    ADD COLUMN IF NOT EXISTS display_title TEXT;
+                """))
+                conn.execute(sqlalchemy.text("""
+                    ALTER TABLE transactions
+                    ADD COLUMN IF NOT EXISTS utr_reference VARCHAR(32);
+                """))
+                conn.execute(sqlalchemy.text("""
+                    CREATE INDEX IF NOT EXISTS idx_transactions_utr_reference
+                    ON transactions (utr_reference)
+                    WHERE utr_reference IS NOT NULL;
                 """))
                 # Clarification Agent memory: stores user-resolved payee/narration -> category rules
                 # (e.g., "upi/rahul" -> "Rent") so future imports auto-categorize without asking again.
@@ -810,9 +1135,9 @@ class DatabaseManager:
                 trans_query = sqlalchemy.text("""
                     INSERT INTO transactions (
                         transaction_date, amount, description, category_id, transaction_type, ai_confidence_score,
-                        is_self_transfer, row_signature, requires_human_review
+                        is_self_transfer, row_signature, requires_human_review, display_title, utr_reference
                     )
-                    VALUES (:date, :amount, :desc, :cat_id, :type, :confidence, :is_transfer, :sig, :review)
+                    VALUES (:date, :amount, :desc, :cat_id, :type, :confidence, :is_transfer, :sig, :review, :display_title, :utr_ref)
                     ON CONFLICT (row_signature) DO UPDATE
                     SET category_id = CASE WHEN CAST(:generic AS BOOLEAN) AND transactions.category_id IS NOT NULL
                                            THEN transactions.category_id ELSE EXCLUDED.category_id END,
@@ -821,7 +1146,8 @@ class DatabaseManager:
                                                    THEN transactions.ai_confidence_score ELSE EXCLUDED.ai_confidence_score END,
                         is_self_transfer = EXCLUDED.is_self_transfer,
                         requires_human_review = CASE WHEN CAST(:generic AS BOOLEAN) AND transactions.category_id IS NOT NULL
-                                                     THEN transactions.requires_human_review ELSE EXCLUDED.requires_human_review END
+                                                     THEN transactions.requires_human_review ELSE EXCLUDED.requires_human_review END,
+                        utr_reference = COALESCE(transactions.utr_reference, EXCLUDED.utr_reference)
                     WHERE NOT transactions.user_locked
                     RETURNING id, (xmax = 0) AS inserted
                 """)
@@ -834,7 +1160,9 @@ class DatabaseManager:
                         transaction_type = :type,
                         is_self_transfer = :is_transfer,
                         ai_confidence_score = COALESCE(CAST(:confidence AS DOUBLE PRECISION), ai_confidence_score),
-                        requires_human_review = COALESCE(CAST(:review AS BOOLEAN), requires_human_review)
+                        requires_human_review = COALESCE(CAST(:review AS BOOLEAN), requires_human_review),
+                        display_title = COALESCE(NULLIF(TRIM(display_title), ''), :display_title),
+                        utr_reference = COALESCE(NULLIF(TRIM(utr_reference), ''), :utr_ref)
                     WHERE id = :id AND NOT user_locked
                 """)
                 reconcile_excel_query = sqlalchemy.text("""
@@ -845,7 +1173,9 @@ class DatabaseManager:
                         is_self_transfer = :is_transfer,
                         ai_confidence_score = 100.0,
                         requires_human_review = FALSE,
-                        user_locked = TRUE
+                        user_locked = TRUE,
+                        display_title = COALESCE(NULLIF(TRIM(display_title), ''), :display_title),
+                        utr_reference = COALESCE(NULLIF(TRIM(utr_reference), ''), :utr_ref)
                     WHERE id = :id AND NOT user_locked
                 """)
                 is_excel_import = str(gcs_uri or "").lower().endswith((".xlsx", ".xls"))
@@ -977,10 +1307,13 @@ class DatabaseManager:
                             review = None
                         else:
                             review = False if final_transfer else needs_review
+                        excel_title = None
                         if excel_over_bank:
                             best_desc = combine_excel_and_bank_description(data.description, match.description)
+                            excel_title = (data.description or "").strip() or None
                         elif bank_over_excel:
                             best_desc = combine_excel_and_bank_description(match.description, data.description)
+                            excel_title = (match.description or "").strip() or None
                         elif is_alert_description(match.description) and not is_alert_description(data.description):
                             best_desc = data.description
                         else:
@@ -992,6 +1325,8 @@ class DatabaseManager:
                             "is_transfer": final_transfer,
                             "confidence": None if unchanged else confidence_val,
                             "review": review,
+                            "display_title": excel_title,
+                            "utr_ref": extract_primary_utr(best_desc) or extract_primary_utr(data.description),
                             "id": match.id,
                         })
                         logger.info(
@@ -1004,6 +1339,9 @@ class DatabaseManager:
                         saved_ids.append(match.id)
                         continue
 
+                    explicit_title = (getattr(data, "display_title", None) or "").strip() or None
+                    if explicit_title is None and is_excel_import and not is_bank_statement_description(data.description):
+                        explicit_title = (data.description or "").strip() or None
                     returned = db_conn.execute(trans_query, {
                         "date": data.transaction_date,
                         "amount": data.amount,
@@ -1015,6 +1353,8 @@ class DatabaseManager:
                         "sig": row_sig,
                         "review": needs_review,
                         "generic": is_generic_category(known_cat),
+                        "display_title": explicit_title,
+                        "utr_ref": extract_primary_utr(data.description),
                     }).fetchone()
                     if returned is None:
                         # The identical row is user_locked, so the update was skipped and nothing came back.

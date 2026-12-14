@@ -136,7 +136,7 @@ Gmail routes return `403` (`Gmail sync is turned off in the demo.`) in the demo.
 | `GET` | `/transactions/months` | Per-period summaries for the ledger navigator: `{months, years, all}`. Each period has counts, income, expense, net, opening and closing balances, and the number of rows that need review. `all` covers all time. |
 | `GET` | `/transactions` | Lists transactions. Returns `{transactions, total}`. Query parameters are below. |
 | `POST` | `/transactions` | Adds a transaction by hand. Body: [`TransactionCreate`](#request-bodies). Returns `{status, message, id}`. |
-| `PUT` | `/transactions/{transaction_id}` | Updates description, category and amount. Body: [`TransactionUpdate`](#request-bodies). A category edit can also save a learned payee rule, which is returned as `learned_rule` (or `null`). Returns `{status, learned_rule, message}`; `404` if the transaction doesn't exist. |
+| `PUT` | `/transactions/{transaction_id}` | Updates clean `display_title`, category, and amount while preserving the immutable raw bank narration and 12-digit UTR in `description`/`utr_reference` (supports `reset_display_title=true`). Body: [`TransactionUpdate`](#request-bodies). A category edit can also save a learned payee rule anchored to the preserved bank narration (`learned_rule` or `null`). Returns `{status, display_title, raw_description, utr_reference, learned_rule, message}`; `404` if the transaction doesn't exist. |
 | `DELETE` | `/transactions/{transaction_id}` | Deletes a transaction and any linked asset entries. Returns `{status, message}`; `404` if it doesn't exist. |
 
 Query parameters of `GET /transactions`:
@@ -146,7 +146,7 @@ Query parameters of `GET /transactions`:
 | `month` | all time | `YYYY-MM` or `ALL` |
 | `type` | all | `EXPENSE` or `INCOME` exclude self-transfers and the Transfer category. `TRANSFER` matches the transfer type, self-transfers and the Transfer category. |
 | `category` | all | Category name, case-insensitive |
-| `search` | none | Case-insensitive substring of the description or category |
+| `search` | none | Case-insensitive substring of `display_title`, raw bank `description`, `utr_reference`, or category |
 | `requires_review` | either | `true` for rows flagged for human review, `false` for the rest |
 | `order_by` | `date` | One of `date`, `amount`, `description`, `category`, `confidence`, `id`, `type`, `review`. Anything else sorts by date. |
 | `order_dir` | `desc` | `asc` or `desc`. Ties are broken by newest `id` first. |
@@ -262,8 +262,8 @@ Field names and defaults come from the Pydantic models in [`app/api.py`](../app/
 
 | Model | Fields |
 | --- | --- |
-| `TransactionCreate` | `date` (`YYYY-MM-DD`), `description`, `category`, `amount`, `type` (default `EXPENSE`) |
-| `TransactionUpdate` | `description`, `category`, `amount` |
+| `TransactionCreate` | `date` (`YYYY-MM-DD`), `description`, optional `display_title`, `category`, `amount`, `type` (default `EXPENSE`) |
+| `TransactionUpdate` | optional `display_title`, optional `reset_display_title` (default `false`), optional `description` (legacy fallback), `category`, `amount` |
 | `BudgetUpdate` | `category`, `monthly_budget` |
 | `ChatRequest` | `message`; `history`: earlier turns as `[{role: "user" or "model", content}]` (default `[]`) |
 | `GmailSettingsRequest` | `email_address`; `app_password` (Google app password); `pdf_password` (default `""`); `allowed_senders` (comma-separated allowlist of bank senders); `auto_sync_enabled` (default `true`); `sync_interval_hours` (default `24`) |

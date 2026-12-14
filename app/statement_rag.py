@@ -426,7 +426,8 @@ def index_transaction_embeddings(
                COALESCE(t.description, '') AS description,
                COALESCE(t.user_locked, FALSE) AS user_locked,
                COALESCE(t.requires_human_review, FALSE) AS requires_review,
-               t.ai_confidence_score
+               t.ai_confidence_score,
+               COALESCE(t.display_title, '') AS display_title
         FROM transactions t
         LEFT JOIN categories c ON t.category_id = c.id
     """
@@ -468,8 +469,11 @@ def index_transaction_embeddings(
         user_locked = bool(row[6])
         requires_review = bool(row[7])
         confidence = row[8]
+        display_title = str(row[9] or "").strip() if len(row) > 9 and row[9] else ""
 
         canonical = _canonical_tx_text(description, tx_type)
+        if not canonical and display_title:
+            canonical = _canonical_tx_text(display_title, tx_type)
         if not canonical:
             continue
 
@@ -479,8 +483,17 @@ def index_transaction_embeddings(
 
         # Store a concise, DLP-redacted summary for Q&A excerpts and k-NN examples.
         redacted_desc, _ = FinancialDLPPipeline().redact(description.strip())
-        redacted_summary = f"{tx_date or ''} | ₹{amount:,.2f} | {tx_type} | {category} | {redacted_desc[:240]}"
-        hash_input = f"{canonical}|{tx_date}|{amount:.2f}|{tx_type}|{category}|{int(verified)}"
+        redacted_title = ""
+        if display_title:
+            redacted_title, _ = FinancialDLPPipeline().redact(display_title)
+        if redacted_title and redacted_title.lower() != redacted_desc.lower():
+            summary_label = f"{redacted_title[:100]} ({redacted_desc[:160]})"
+            embed_input = f"{canonical} | {redacted_title[:100]}"
+        else:
+            summary_label = redacted_desc[:240]
+            embed_input = canonical
+        redacted_summary = f"{tx_date or ''} | ₹{amount:,.2f} | {tx_type} | {category} | {summary_label}"
+        hash_input = f"{embed_input}|{tx_date}|{amount:.2f}|{tx_type}|{category}|{int(verified)}"
         content_hash = hashlib.sha256(hash_input.encode("utf-8")).hexdigest()
 
         if existing_hashes.get(tx_id) == content_hash:
@@ -497,7 +510,7 @@ def index_transaction_embeddings(
             "category": category,
             "redacted_text": redacted_summary,
             "verified": verified,
-            "_embed_input": canonical,
+            "_embed_input": embed_input,
         })
 
     for start in range(0, len(to_embed), 16):
@@ -599,7 +612,8 @@ def index_ledger(
                t.amount,
                COALESCE(t.transaction_type, 'EXPENSE') AS tx_type,
                COALESCE(c.name, 'Uncategorized') AS category,
-               COALESCE(t.description, '') AS description
+               COALESCE(t.description, '') AS description,
+               COALESCE(t.display_title, '') AS display_title
         FROM transactions t
         LEFT JOIN categories c ON t.category_id = c.id
     """
@@ -614,13 +628,20 @@ def index_ledger(
 
     grouped: Dict[str, List[str]] = defaultdict(list)
     dlp = FinancialDLPPipeline()
-    for tx_date, tx_month, amount, tx_type, category, description in rows:
+    for row in rows:
+        tx_date, tx_month, amount, tx_type, category, description = row[:6]
+        raw_title = str(row[6] or "").strip() if len(row) > 6 and row[6] else ""
         if not tx_month:
             continue
         redacted_desc, _ = dlp.redact(str(description or "").strip())
+        if raw_title and raw_title.lower() != str(description or "").strip().lower():
+            redacted_title, _ = dlp.redact(raw_title)
+            line_desc = f"{redacted_title} ({redacted_desc})"
+        else:
+            line_desc = redacted_desc
         amt_str = f"₹{float(amount or 0):,.2f}"
         grouped[str(tx_month)].append(
-            f"{tx_date} | {amt_str} | {str(tx_type).upper()} | {category} | {redacted_desc}"
+            f"{tx_date} | {amt_str} | {str(tx_type).upper()} | {category} | {line_desc}"
         )
 
     months_scanned = len(grouped)

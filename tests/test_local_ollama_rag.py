@@ -1722,6 +1722,135 @@ def test_statement_rag_initialize_cached_per_pool_and_dlp_logs_debug(local_runti
     assert not [r for r in caplog.records if r.levelno >= logging.INFO]
 
 
+def test_clean_display_title_and_hidden_utr_preservation(local_runtime_env):
+    from database import clean_display_title, extract_payment_rail, extract_primary_utr
+
+    cases = [
+        (
+            "UPI/DR/692650477924/SRI LAKSHMI TEA STALL/PYTM/paytmqr28100505779104@paytm/UPI",
+            "Sri Lakshmi Tea Stall",
+            "UPI",
+            "692650477924",
+        ),
+        (
+            "UPI/DR/619708008359/LAKSHMAMMA K/UTIB/lakshmamma.k1979@okaxis/Salary Nov",
+            "Lakshmamma K · Salary Nov",
+            "UPI",
+            "619708008359",
+        ),
+        (
+            "UPI/SWIGGY/624512345678/Payment from PhonePe (Ref: UPI-624512345678)",
+            "Swiggy",
+            "UPI",
+            "624512345678",
+        ),
+        (
+            "TO TRANSFER-UPI/DR/624512345678/ZOMATO/HDFC/zomato@okhdfcbank/Food-",
+            "Zomato · Food",
+            "UPI",
+            "624512345678",
+        ),
+        (
+            "POS 4521XXXXXXXX1234 PAYU*TECHSHOP ONLINE",
+            "Techshop Online",
+            "POS",
+            None,
+        ),
+        (
+            "NEFT CR-HDFC0000001-ACME TECHNOLOGIES PVT LTD-SALARY OCT 2026",
+            "Acme Technologies Pvt Ltd · Salary Oct 2026",
+            "NEFT",
+            None,
+        ),
+        (
+            "[HDFC Alert] Rs.450.00 debited from A/c XX1234 to VPA swiggy@axisbank on 14-10-26 (Ref 528419304812)",
+            "Swiggy",
+            "UPI",
+            "528419304812",
+        ),
+        (
+            "Friends Party [Kotak Statement] UPI/ROHIT/624512345678/Payment from PhonePe",
+            "Friends Party",
+            "UPI",
+            "624512345678",
+        ),
+        (
+            "Friends Party",
+            "Friends Party",
+            None,
+            None,
+        ),
+    ]
+    for raw, expected_title, expected_rail, expected_utr in cases:
+        assert clean_display_title(raw) == expected_title
+        assert extract_payment_rail(raw) == expected_rail
+        assert extract_primary_utr(raw) == expected_utr
+
+
+def test_transactions_api_returns_clean_titles_and_preserves_raw_utr_on_edit(local_runtime_env):
+    client = TestClient(api.app, raise_server_exceptions=False)
+    headers = {"Authorization": f"Bearer {_firebase_jwt()}"}
+    fake_db = MagicMock()
+
+    raw_upi = "UPI/DR/692650477924/ROHIT SHARMA/HDFC/rohit@okhdfcbank/Payment"
+    fake_get_conn = MagicMock()
+    fake_get_conn.execute.return_value.fetchall.return_value = [
+        (501, "2026-11-12", 1800.0, raw_upi, "Food", "EXPENSE", 100.0, False, False, "Friends Party", "692650477924"),
+        (502, "2026-11-13", 350.0, "UPI/SWIGGY/624512345678/Payment from PhonePe", "Food", "EXPENSE", 95.0, False, False, None, None),
+    ]
+    fake_db.pool.connect.return_value.__enter__.return_value = fake_get_conn
+
+    with patch("api.DatabaseManager", return_value=fake_db):
+        r_list = client.get("/transactions?month=2026-11", headers=headers)
+        assert r_list.status_code == 200
+        txs = r_list.json()["transactions"]
+        assert txs[0]["display_title"] == "Friends Party"
+        assert txs[0]["has_custom_title"] is True
+        assert txs[0]["raw_description"] == raw_upi
+        assert txs[0]["utr_reference"] == "692650477924"
+        assert txs[0]["payment_rail"] == "UPI"
+
+        assert txs[1]["display_title"] == "Swiggy"
+        assert txs[1]["has_custom_title"] is False
+        assert txs[1]["utr_reference"] == "624512345678"
+        assert txs[1]["payment_rail"] == "UPI"
+
+    # Editing display_title to "Friends Party" preserves raw bank narration + UTR and anchors learned_rules to raw bank narration
+    fake_put_conn = MagicMock()
+    captured_params = {}
+
+    def _capture_exec(stmt, params=None):
+        sql = str(stmt)
+        if "SELECT id FROM categories" in sql:
+            return SimpleNamespace(fetchone=lambda: (2,))
+        captured_params.update(params or {})
+        return SimpleNamespace(fetchone=lambda: ("EXPENSE", raw_upi, "Friends Party", "692650477924"))
+
+    fake_put_conn.execute.side_effect = _capture_exec
+    fake_db.pool.begin.return_value.__enter__.return_value = fake_put_conn
+    fake_db.save_learned_rule.return_value = {"pattern": "rohit sharma", "category": "Food", "retroactively_updated": 0}
+
+    with patch("api.DatabaseManager", return_value=fake_db), \
+         patch("statement_rag.schedule_sync_after_mutation") as mock_sched:
+        r_put = client.put(
+            "/transactions/501",
+            json={"display_title": "Friends Party", "category": "Food", "amount": 1800.0},
+            headers=headers,
+        )
+        assert r_put.status_code == 200
+        body = r_put.json()
+        assert body["display_title"] == "Friends Party"
+        assert body["raw_description"] == raw_upi
+        assert body["utr_reference"] == "692650477924"
+        assert captured_params["preserve_raw_only"] is True
+        assert captured_params["display_title"] == "Friends Party"
+        # Learned rule must extract pattern from preserved bank narration, NOT "friends party"
+        saved_pattern = fake_db.save_learned_rule.call_args.kwargs["pattern"]
+        assert "friends party" not in saved_pattern.lower()
+        mock_sched.assert_called_once_with(fake_db.pool, transaction_ids=[501])
+
+
+
 
 
 

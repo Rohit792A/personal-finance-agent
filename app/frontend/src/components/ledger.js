@@ -21,6 +21,11 @@ import {
   formatMonthYear,
   getCategoryBadgeClass,
   getTypeBadgeClass,
+  getTransactionDisplayTitle,
+  getTransactionRawNarration,
+  getTransactionUtr,
+  getTransactionRail,
+  getRailBadgeClass,
 } from '../utils/formatters.js';
 import { escapeHtml } from '../utils/dom.js';
 import { editModal, addTransactionModal, voiceClarificationModal } from './modal.js';
@@ -339,7 +344,7 @@ export class LedgerComponent {
                 <input
                   type="text"
                   id="ledger-search"
-                  placeholder="Search merchant, notes, category..."
+                  placeholder="Search title, merchant, UTR, or category..."
                   class="w-full pl-9 pr-4 py-2 text-xs bg-slate-900 border border-slate-700/80 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-all"
                 />
               </div>
@@ -1697,9 +1702,18 @@ export class LedgerComponent {
       }
 
       if (this.searchQuery) {
-        const desc = (tx.description || '').toLowerCase();
+        const displayTitle = getTransactionDisplayTitle(tx).toLowerCase();
+        const rawDesc = getTransactionRawNarration(tx).toLowerCase();
+        const utr = (getTransactionUtr(tx) || '').toLowerCase();
+        const rail = (getTransactionRail(tx) || '').toLowerCase();
         const cat = (tx.category || '').toLowerCase();
-        if (!desc.includes(this.searchQuery) && !cat.includes(this.searchQuery)) {
+        if (
+          !displayTitle.includes(this.searchQuery) &&
+          !rawDesc.includes(this.searchQuery) &&
+          !utr.includes(this.searchQuery) &&
+          !rail.includes(this.searchQuery) &&
+          !cat.includes(this.searchQuery)
+        ) {
           return false;
         }
       }
@@ -1895,6 +1909,14 @@ export class LedgerComponent {
           ? `⚠️ Needs Review (${tx.category || 'Uncategorized'})`
           : tx.category || 'Other';
 
+        const displayTitle = getTransactionDisplayTitle(tx);
+        const rawNarration = getTransactionRawNarration(tx);
+        const utrRef = getTransactionUtr(tx);
+        const paymentRail = getTransactionRail(tx);
+        const hasHiddenDetails = Boolean(
+          utrRef || (rawNarration && rawNarration.toLowerCase() !== displayTitle.toLowerCase())
+        );
+
         return `
           <tr class="${rowClass}" data-id="${escapeHtml(tx.id)}">
             <!-- Date -->
@@ -1904,9 +1926,49 @@ export class LedgerComponent {
 
             <!-- Description -->
             <td class="py-3.5 px-4">
-              <div class="font-medium text-slate-200 text-sm max-w-xs md:max-w-sm truncate" title="${escapeHtml(tx.description)}">
-                ${escapeHtml(tx.description)}
+              <div class="flex items-center gap-1.5 max-w-xs md:max-w-sm">
+                <span class="font-medium text-slate-200 text-sm truncate" title="${escapeHtml(displayTitle)}">
+                  ${escapeHtml(displayTitle)}
+                </span>
+                ${
+                  paymentRail
+                    ? `<span class="shrink-0 inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase tracking-wide border ${getRailBadgeClass(paymentRail)}">${escapeHtml(paymentRail)}</span>`
+                    : ''
+                }
+                ${
+                  hasHiddenDetails
+                    ? `<button
+                        type="button"
+                        class="bank-ref-toggle shrink-0 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium text-slate-400 hover:text-indigo-300 bg-slate-800/70 hover:bg-indigo-950/60 border border-slate-700/60 transition-colors cursor-pointer"
+                        data-id="${escapeHtml(tx.id)}"
+                        aria-expanded="false"
+                        title="Show raw bank narration &amp; UTR"
+                      >
+                        <span>Ref</span>
+                        <span class="bank-ref-chevron text-[8px]">▾</span>
+                      </button>`
+                    : ''
+                }
               </div>
+              ${
+                hasHiddenDetails
+                  ? `<div class="bank-ref-drawer hidden mt-2 p-2.5 rounded-lg bg-slate-950/80 border border-slate-800/90 max-w-sm space-y-1.5 text-[11px]" data-drawer-id="${escapeHtml(tx.id)}">
+                      ${
+                        utrRef
+                          ? `<div class="flex items-center justify-between gap-2">
+                              <span class="text-slate-400">UTR: <code class="font-mono text-indigo-300">${escapeHtml(utrRef)}</code></span>
+                              <button
+                                type="button"
+                                class="copy-utr-btn px-2 py-0.5 rounded text-[10px] font-medium bg-indigo-500/15 hover:bg-indigo-500/30 text-indigo-300 border border-indigo-500/30 transition-colors cursor-pointer"
+                                data-utr="${escapeHtml(utrRef)}"
+                              >Copy UTR</button>
+                            </div>`
+                          : ''
+                      }
+                      <div class="text-[10px] font-mono text-slate-400 break-all leading-relaxed">${escapeHtml(rawNarration)}</div>
+                    </div>`
+                  : ''
+              }
               ${
                 needsReview
                   ? `<div class="inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/30 animate-pulse">
@@ -2008,6 +2070,14 @@ export class LedgerComponent {
             : getCategoryBadgeClass(tx.category);
           const categoryLabel = needsReview ? '⚠️ Needs Review' : tx.category || 'Other';
 
+          const displayTitle = getTransactionDisplayTitle(tx);
+          const rawNarration = getTransactionRawNarration(tx);
+          const utrRef = getTransactionUtr(tx);
+          const paymentRail = getTransactionRail(tx);
+          const hasHiddenDetails = Boolean(
+            utrRef || (rawNarration && rawNarration.toLowerCase() !== displayTitle.toLowerCase())
+          );
+
           return `
             <div class="labs-tx-card p-4 flex flex-col justify-between gap-3 ${
               needsReview ? 'ring-1 ring-amber-500/40' : ''
@@ -2016,6 +2086,11 @@ export class LedgerComponent {
                 <div class="flex items-center justify-between gap-2">
                   <span class="text-[11px] font-mono tabular-nums text-slate-400">${escapeHtml(formatDate(tx.date))}</span>
                   <div class="flex items-center gap-1.5">
+                    ${
+                      paymentRail
+                        ? `<span class="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase tracking-wide border ${getRailBadgeClass(paymentRail)}">${escapeHtml(paymentRail)}</span>`
+                        : ''
+                    }
                     <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-medium border ${categoryPillClass}">
                       ${escapeHtml(categoryLabel)}
                     </span>
@@ -2027,11 +2102,42 @@ export class LedgerComponent {
                   </div>
                 </div>
 
-                <div class="font-semibold text-slate-100 text-sm line-clamp-2 break-words" title="${escapeHtml(
-                  tx.description
-                )}">
-                  ${escapeHtml(tx.description)}
+                <div class="flex items-start justify-between gap-2">
+                  <div class="font-semibold text-slate-100 text-sm line-clamp-2 break-words" title="${escapeHtml(
+                    displayTitle
+                  )}">
+                    ${escapeHtml(displayTitle)}
+                  </div>
+                  ${
+                    hasHiddenDetails
+                      ? `<button
+                          type="button"
+                          class="bank-ref-toggle shrink-0 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium text-slate-400 hover:text-indigo-300 bg-slate-800/70 border border-slate-700/60 cursor-pointer"
+                          data-id="${escapeHtml(tx.id)}"
+                          aria-expanded="false"
+                          title="Show raw bank narration &amp; UTR"
+                        >
+                          <span>Ref</span>
+                          <span class="bank-ref-chevron text-[8px]">▾</span>
+                        </button>`
+                      : ''
+                  }
                 </div>
+                ${
+                  hasHiddenDetails
+                    ? `<div class="bank-ref-drawer hidden p-2 rounded-lg bg-slate-950/80 border border-slate-800/90 space-y-1 text-[10px]" data-drawer-id="${escapeHtml(tx.id)}">
+                        ${
+                          utrRef
+                            ? `<div class="flex items-center justify-between gap-2">
+                                <span class="text-slate-400">UTR: <code class="font-mono text-indigo-300">${escapeHtml(utrRef)}</code></span>
+                                <button type="button" class="copy-utr-btn px-1.5 py-0.5 rounded text-[10px] bg-indigo-500/15 hover:bg-indigo-500/30 text-indigo-300 border border-indigo-500/30 cursor-pointer" data-utr="${escapeHtml(utrRef)}">Copy</button>
+                              </div>`
+                            : ''
+                        }
+                        <div class="font-mono text-slate-400 break-all">${escapeHtml(rawNarration)}</div>
+                      </div>`
+                    : ''
+                }
               </div>
 
               <div class="pt-2 border-t border-white/5 flex items-end justify-between gap-2">
@@ -2074,7 +2180,42 @@ export class LedgerComponent {
       });
     }
 
-    // Attach Voice Resolve, Edit, and Delete button listeners across both Table and Bento views
+    // Attach Voice Resolve, Edit, Delete, Bank Ref Drawer, and Copy UTR listeners across both views
+    this.container.querySelectorAll('.bank-ref-toggle').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const host = btn.closest('td, .labs-tx-card');
+        const drawer = host?.querySelector('.bank-ref-drawer');
+        const chevron = btn.querySelector('.bank-ref-chevron');
+        if (!drawer) return;
+        const willShow = drawer.classList.contains('hidden');
+        drawer.classList.toggle('hidden', !willShow);
+        btn.setAttribute('aria-expanded', willShow ? 'true' : 'false');
+        if (chevron) chevron.textContent = willShow ? '▴' : '▾';
+      });
+    });
+
+    this.container.querySelectorAll('.copy-utr-btn').forEach((btn) => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const utr = btn.getAttribute('data-utr') || '';
+        if (!utr) return;
+        try {
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(utr);
+          }
+          const orig = btn.textContent;
+          btn.textContent = 'Copied!';
+          toast.show(`Copied UTR ${utr}`, 'success');
+          setTimeout(() => {
+            btn.textContent = orig;
+          }, 1500);
+        } catch {
+          toast.show(`UTR: ${utr}`, 'info');
+        }
+      });
+    });
+
     this.container.querySelectorAll('.voice-resolve-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const id = btn.getAttribute('data-id');
@@ -2121,7 +2262,7 @@ export class LedgerComponent {
 
   async confirmDelete(id) {
     const tx = this.transactions.find((t) => String(t.id) === String(id));
-    const desc = tx?.description || `#${id}`;
+    const desc = tx ? getTransactionDisplayTitle(tx) : `#${id}`;
     if (!confirm(`Are you sure you want to delete transaction "${desc}"?`)) {
       return;
     }
@@ -2164,14 +2305,17 @@ export class LedgerComponent {
       if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
       return `"${text.replace(/"/g, '""')}"`;
     };
-    const headers = ['ID', 'Date', 'Description', 'Category', 'Amount', 'Type', 'Confidence'];
+    const headers = ['ID', 'Date', 'Title', 'Category', 'Amount', 'Type', 'Rail', 'UTR Reference', 'Raw Bank Narration', 'Confidence'];
     const rows = this.filteredTransactions.map((tx) => [
       tx.id,
       csvCell(tx.date),
-      csvCell(tx.description),
+      csvCell(getTransactionDisplayTitle(tx)),
       csvCell(tx.category),
       tx.amount,
       csvCell(tx.type || 'EXPENSE'),
+      csvCell(getTransactionRail(tx) || ''),
+      csvCell(getTransactionUtr(tx) || ''),
+      csvCell(getTransactionRawNarration(tx)),
       tx.confidence ? `${Math.round(tx.confidence)}%` : '100%',
     ]);
 
